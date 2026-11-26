@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureConfig } from "../src/core/config.js";
@@ -25,6 +25,7 @@ import type { RunRecord } from "../src/core/types.js";
 const roots: string[] = [];
 
 function tempRoot(): string {
+  mkdirSync(path.join(process.cwd(), ".envidence"), { recursive: true });
   const root = mkdtempSync(path.join(process.cwd(), ".envidence", "vitest-core-"));
   roots.push(root);
   return root;

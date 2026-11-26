@@ -20,6 +20,7 @@ import { sha256 } from "../src/core/util.js";
 const roots: string[] = [];
 
 function makeRoot(): string {
+  mkdirSync(path.join(process.cwd(), ".envidence"), { recursive: true });
   const root = mkdtempSync(path.join(process.cwd(), ".envidence", "vitest-rollback-"));
   roots.push(root);
   return root;

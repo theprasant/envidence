@@ -8,6 +8,7 @@ const roots: string[] = [];
 const servers: UiServer[] = [];
 
 function fixture(): { root: string; home: string; uiDir: string } {
+  mkdirSync(path.join(process.cwd(), ".envidence"), { recursive: true });
   const root = mkdtempSync(path.join(process.cwd(), ".envidence", "vitest-ui-"));
   roots.push(root);
   const seed = seedDemo(root, { reset: true });
