@@ -1,10 +1,13 @@
-# Publishes to npm when a version tag such as v1.1.0 is pushed.
+# Stages a release on npm when a version tag such as v1.1.0 is pushed.
 #
 # This uses npm trusted publishing, so there is no NPM_TOKEN secret anywhere.
+# The workflow only stages the package. It goes live after you approve it on
+# npmjs.com (package page, Staged Packages) or with `npm stage approve <id>`,
+# both of which ask for your 2FA.
+#
 # One-time setup on npmjs.com: package settings, Trusted publisher, GitHub Actions,
-# repository theprasant/envidence, workflow file release.yml, environment npm.
-# After the first trusted publish, set "Require two-factor authentication and
-# disallow tokens" in the package's publishing access settings.
+# repository theprasant/envidence, workflow file release.yml, environment npm,
+# with "Allow npm publish" left unticked so this workflow can only stage.
 name: Release
 
 on:
@@ -36,7 +39,7 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      # Trusted publishing needs npm 11.5.1 or newer.
+      # Staged publishing needs npm 11.15.0 or newer.
       - name: Update npm
         run: npm install -g npm@latest
 
@@ -58,5 +61,5 @@ jobs:
         run: npm run release:check
 
       # prepack builds dist; provenance is added automatically for trusted publishing.
-      - name: Publish
-        run: npm publish --access public
+      - name: Stage the release
+        run: npm stage publish --access public
