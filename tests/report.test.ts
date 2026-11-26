@@ -101,10 +101,14 @@ describe("HTML case report", () => {
         redaction: "none",
         home,
       });
-      expect(JSON.stringify(standard)).toContain("<home>\\\\AppData");
-      expect(JSON.stringify(strict)).not.toContain("C:\\\\Users\\\\demo");
+      // The demo uses Windows paths on Windows and POSIX paths elsewhere. JSON escapes backslashes.
+      const json = (text: string) => JSON.stringify(text).slice(1, -1);
+      const windows = process.platform === "win32";
+      const demoHome = windows ? "C:\\Users\\demo" : "/Users/demo";
+      expect(JSON.stringify(standard)).toContain(json(windows ? "<home>\\AppData" : "<home>/AppData"));
+      expect(JSON.stringify(strict)).not.toContain(json(demoHome));
       expect(JSON.stringify(strict)).not.toContain("atlas-dev");
-      expect(JSON.stringify(none)).toContain("C:\\\\Users\\\\demo");
+      expect(JSON.stringify(none)).toContain(json(demoHome));
       expect(JSON.stringify(none)).not.toContain(FAKE_TOKEN);
       expect(renderReportHtml(none)).toContain("Unredacted local report");
       expect(renderReportHtml(none)).toContain("redaction: none");
