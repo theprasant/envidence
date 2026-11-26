@@ -3,8 +3,8 @@ import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import { runJsonPowerShell, runProcess } from "../core/exec.js";
 import { redactText } from "../core/redact.js";
-import { asArray, isWindows, normalizePath, nowIso, splitPathList } from "../core/util.js";
 import type { DiskInfo, HostInfo, PathInfo, ShellInfo, TimeInfo } from "../core/types.js";
+import { asArray, isWindows, normalizePath, nowIso, splitPathList } from "../core/util.js";
 
 type RawBasic = {
   host?: {
@@ -120,11 +120,7 @@ export async function collectBasic(): Promise<BasicData> {
 export function basicFallback(): BasicData {
   const envUser: Record<string, string> = {};
   const envMachine: Record<string, string> = {};
-  const pathInfo = normalizePathInfo(
-    process.env.PATH ?? "",
-    process.env.PATH ?? "",
-    process.env.PATH ?? "",
-  );
+  const pathInfo = normalizePathInfo(process.env.PATH ?? "", process.env.PATH ?? "", process.env.PATH ?? "");
   return {
     host: {
       os: `${os.type()} ${os.release()}`,

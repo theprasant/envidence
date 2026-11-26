@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import type { Command } from "commander";
 import pc from "picocolors";
-import { DEMO_CASE_ID, seedDemo } from "../core/demo.js";
 import { ensureConfig, resolveHome } from "../core/config.js";
+import { DEMO_CASE_ID, seedDemo } from "../core/demo.js";
 import { Logger } from "../core/logger.js";
 import { openLocalFile } from "../core/open.js";
 import { startUiServer } from "../server/ui.js";
@@ -17,10 +17,10 @@ type UiOptions = {
 export function registerUi(program: Command): void {
   program
     .command("ui")
-    .description("Serve the local case-file dashboard on 127.0.0.1")
-    .option("--port <n>", "port to bind (default: config ui.port or 4317)")
-    .option("--no-open", "do not open the browser automatically")
-    .option("--demo", "open the deterministic demo case")
+    .description("Open the dashboard, served on 127.0.0.1 only")
+    .option("--port <n>", "port to use (default: ui.port from config, 4317)")
+    .option("--no-open", "print the link instead of opening a browser")
+    .option("--demo", "open the sample data instead of your store")
     .action(async (options: UiOptions, command: Command) => {
       const globals = command.optsWithGlobals() as {
         store?: string;
@@ -48,16 +48,12 @@ export function registerUi(program: Command): void {
       const port = parsePort(options.port);
       const ui = await startUiServer({ home, port });
       if (globals.json) {
-        process.stdout.write(
-          `${JSON.stringify({ url: ui.url, port: ui.port, home: ui.home }, null, 2)}\n`,
-        );
+        process.stdout.write(`${JSON.stringify({ url: ui.url, port: ui.port, home: ui.home }, null, 2)}\n`);
       } else {
         logger.header("Envidence dashboard");
         logger.raw(`  ${pc.dim("Local")}   ${pc.bold(ui.url)}`);
         logger.raw(`  ${pc.dim("Store")}   ${ui.home}`);
-        logger.raw(
-          `  ${pc.dim("Access")}  token-protected · bound to 127.0.0.1 · no network calls`,
-        );
+        logger.raw(`  ${pc.dim("Access")}  token-protected · bound to 127.0.0.1 · no network calls`);
         logger.raw(pc.dim("  Press Ctrl+C to stop."));
         logger.blank();
       }

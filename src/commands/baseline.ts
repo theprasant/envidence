@@ -1,19 +1,17 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
 import type { CliContext } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { diffSnapshots } from "../core/diff.js";
-import { formatRelativeTime, formatTimestamp } from "../core/util.js";
 import type { BaselineRecord } from "../core/types.js";
+import { formatRelativeTime, formatTimestamp } from "../core/util.js";
 
 type BaselineOptions = {
   label?: string;
 };
 
 export function registerBaseline(program: Command): void {
-  const baseline = program
-    .command("baseline")
-    .description("Manage known-good baselines");
+  const baseline = program.command("baseline", { hidden: true }).description("Older name for evd tag");
 
   baseline
     .command("set")
@@ -23,10 +21,7 @@ export function registerBaseline(program: Command): void {
     .action(async (snapshotRef: string, options: BaselineOptions, command: Command) => {
       await withContext(command, async (context) => {
         const snapshot = context.store.getSnapshot(snapshotRef);
-        const record = context.store.setBaseline(
-          snapshot.id,
-          options.label ?? "Known good",
-        );
+        const record = context.store.setBaseline(snapshot.id, options.label ?? "Known good");
         context.store.logEvent("baseline.set", { baseline: record.id, snapshot: snapshot.id });
         if (context.json) {
           printJson({ baseline: record, snapshot: context.store.getSnapshotMeta(snapshot.id) });
@@ -67,7 +62,7 @@ export function registerBaseline(program: Command): void {
             printJson({ baseline: null });
             return;
           }
-          context.logger.info("No active baseline. Run `evd baseline set` or `evd init`.");
+          context.logger.info("Nothing is tagged good yet. Run `evd tag good` to tag your latest snapshot.");
           return;
         }
         const baselineSnapshot = context.store.getSnapshot(active.snapshotId);
@@ -94,7 +89,9 @@ export function registerBaseline(program: Command): void {
         }
         context.logger.raw(`${pc.bold(active.id)}  ${active.label}`);
         context.logger.raw(`  Snapshot   ${active.snapshotId}`);
-        context.logger.raw(`  Set        ${formatTimestamp(active.createdAt)} (${formatRelativeTime(active.createdAt)})`);
+        context.logger.raw(
+          `  Set        ${formatTimestamp(active.createdAt)} (${formatRelativeTime(active.createdAt)})`,
+        );
         context.logger.raw(`  Latest     ${latestMeta?.id ?? "none"}`);
         context.logger.raw(`  Drift      ${drift} non-volatile change${drift === 1 ? "" : "s"}`);
       });
@@ -126,4 +123,64 @@ function printBaselineLine(context: CliContext, item: BaselineRecord): void {
   context.logger.raw(
     `${item.active ? pc.green("●") : pc.dim("○")} ${pc.bold(item.id)}  ${item.snapshotId}  ${formatRelativeTime(item.createdAt)}  ${item.label}`,
   );
+}
+
+/**
+ * `evd tag good [snapshot]` marks a snapshot as the known-good state, like a git tag.
+ * `evd tag` with no arguments shows the current one.
+ */
+export function registerTag(program: Command): void {
+  program
+    .command("tag")
+    .description("Mark a snapshot as known good, or show the current good tag")
+    .argument("[name]", 'only "good" is supported for now')
+    .argument("[snapshot]", "snapshot to tag (default: your last save)")
+    .option("-m, --message <label>", 'a note, for example "tests pass on node 24"')
+    .option("--list", "list every snapshot that was ever tagged good")
+    .action(
+      async (
+        name: string | undefined,
+        snapshotRef: string | undefined,
+        options: { message?: string; list?: boolean },
+        command: Command,
+      ) => {
+        await withContext(command, async (context) => {
+          if (options.list) {
+            const baselines = context.store.listBaselines(50);
+            if (context.json) return printJson({ baselines });
+            if (baselines.length === 0) return context.logger.info("Nothing is tagged good yet.");
+            for (const item of baselines) printBaselineLine(context, item);
+            return;
+          }
+          if (!name) {
+            const active = context.store.getActiveBaseline();
+            if (context.json) return printJson({ good: active });
+            if (!active) {
+              context.logger.info("Nothing is tagged good yet. Run `evd tag good` when things work.");
+              return;
+            }
+            context.logger.raw(
+              `good -> ${pc.bold(active.snapshotId)}  ${active.label}  ${pc.dim(formatRelativeTime(active.createdAt))}`,
+            );
+            context.logger.raw(
+              pc.dim(`  ${context.logger.cyan("evd diff good")} shows what changed since then.`),
+            );
+            return;
+          }
+          if (name !== "good") {
+            throw new Error(`Only "good" can be tagged right now. Try: evd tag good ${name}`);
+          }
+          const snapshot = context.store.getSnapshot(
+            snapshotRef ?? (context.store.latestSavedSnapshotMeta() ? "last" : "latest"),
+          );
+          const record = context.store.setBaseline(
+            snapshot.id,
+            options.message ?? snapshot.label ?? "Known good",
+          );
+          context.store.logEvent("baseline.set", { baseline: record.id, snapshot: snapshot.id });
+          if (context.json) return printJson({ good: record });
+          context.logger.success(`Tagged ${pc.bold(snapshot.id)} as good.`);
+        });
+      },
+    );
 }

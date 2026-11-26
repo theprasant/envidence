@@ -1,12 +1,5 @@
-import type {
-  Change,
-  Confidence,
-  Finding,
-  JsonValue,
-  ProjectContext,
-  RunRecord,
-} from "./types.js";
 import type { Store } from "./store.js";
+import type { Change, Confidence, Finding, JsonValue, ProjectContext, RunRecord } from "./types.js";
 import { clamp, stripAnsi, truncate } from "./util.js";
 
 export type RankInput = {
@@ -39,15 +32,25 @@ export function rankFindings(input: RankInput): Finding[] {
       eligible: false,
     };
     const boost = signalBoost(classified.rule, signals);
+    // Changes made while the command ran are the strongest leads. Older drift still
+    // counts, a bit less. Terminal-only differences count least unless stderr points
+    // at a missing or different tool.
     const recency = change.origin === "pre-existing" ? 0.9 : 1;
-    const raw = classified.base * classified.relevance * recency * (1 + 0.5 * correlation.lift) * boost;
+    const session = change.scope === "session" ? (boost > 1 ? 0.9 : 0.6) : 1;
+    const raw =
+      classified.base * classified.relevance * recency * session * (1 + 0.5 * correlation.lift) * boost;
     const score = Math.round(clamp(raw * 100, 0, 100));
     const evidence: string[] = [
       `${change.label}: ${change.summary}`,
       change.origin === "pre-existing"
-        ? "Present before the command window."
-        : "Observed during the command window.",
+        ? "Already different before the command started."
+        : "Changed while the command ran.",
     ];
+    if (change.scope === "session") {
+      evidence.push(
+        "Only this terminal sees it. Your saved user and machine settings did not change, so a new terminal may behave differently.",
+      );
+    }
     if (classified.relevance >= 0.9) {
       evidence.push(classified.relevanceReason);
     } else if (classified.relevance > 0.5) {
@@ -63,7 +66,7 @@ export function rankFindings(input: RankInput): Finding[] {
       if (match) evidence.push(`stderr: ${truncate(match, 220)}`);
     }
     if (change.volatile) {
-      evidence.push("Volatile/background value; treat this as a weak signal.");
+      evidence.push("This value changes on its own, so treat it as a weak signal.");
     }
     return {
       finding: {
@@ -92,19 +95,13 @@ export function rankFindings(input: RankInput): Finding[] {
   findings.sort((a, b) => b.raw - a.raw || b.finding.score - a.finding.score);
   const topScore = findings[0]?.finding.score ?? 0;
   const secondScore = findings[1]?.finding.score ?? 0;
+  // Only a lead that is both strong and clearly ahead of the next one gets "high".
   const topConfidence: Confidence =
     topScore >= 70 && topScore - secondScore >= 15 ? "high" : topScore >= 45 ? "medium" : "low";
   return findings.map(({ finding }, index) => ({
     ...finding,
     rank: index + 1,
-    confidence:
-      index === 0
-        ? topConfidence
-        : finding.score >= 70
-          ? "medium"
-          : finding.score >= 45
-            ? "medium"
-            : "low",
+    confidence: index === 0 ? topConfidence : finding.score >= 55 ? "medium" : "low",
   }));
 }
 
@@ -141,7 +138,7 @@ function classifyChange(
           ? `The project or command uses ${toolName}.`
           : `${toolName} is not referenced by this project.`,
         title: `${humanToolName(toolName)} version ${major ? "jumped" : "changed"}`,
-        description: `${humanToolName(toolName)} ${before ?? "not installed"} → ${after ?? "not installed"}.`,
+        description: `${humanToolName(toolName)} ${before ?? "not installed"} -> ${after ?? "not installed"}.`,
         fix: before
           ? `Pin ${toolName} to ${before} or use the version this project expects.`
           : `Install the expected ${toolName} version.`,
@@ -178,7 +175,7 @@ function classifyChange(
       title: `Global ${manager} package ${name} changed`,
       description:
         change.kind === "changed"
-          ? `${name}: ${String(change.before ?? "—")} → ${String(change.after ?? "—")}.`
+          ? `${name}: ${String(change.before ?? "none")} -> ${String(change.after ?? "none")}.`
           : `${name} was ${change.kind}.`,
       fix: fixPackage(manager, name, change),
       actionable: true,
@@ -281,9 +278,7 @@ function classifyChange(
         rule: "config.npmrc",
         base: 0.7,
         relevance: npmCommand ? 1 : 0.5,
-        relevanceReason: npmCommand
-          ? "The failing command uses npm."
-          : "The command does not use npm.",
+        relevanceReason: npmCommand ? "The failing command uses npm." : "The command does not use npm.",
         title: "npm configuration changed",
         description: `npm config: ${change.summary}.`,
         fix: "Review .npmrc; restore the registry/proxy settings that worked.",
@@ -524,7 +519,11 @@ const SIGNAL_DEFINITIONS: Array<{ pattern: RegExp; boost: number; rules: RegExp 
     boost: 1.5,
     rules: /^(tool\.|path\.|package\.)/,
   },
-  { pattern: /EACCES|permission denied|access is denied/i, boost: 1.3, rules: /^(service\.|config\.|shell\.)/ },
+  {
+    pattern: /EACCES|permission denied|access is denied/i,
+    boost: 1.3,
+    rules: /^(service\.|config\.|shell\.)/,
+  },
   {
     pattern: /ETIMEDOUT|ENOTFOUND|ECONNREFUSED|getaddrinfo|network is unreachable/i,
     boost: 1.4,

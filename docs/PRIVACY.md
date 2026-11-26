@@ -1,149 +1,108 @@
 # Privacy
 
-Envidence keeps evidence on the machine that produced it. There is no account, cloud sync, telemetry, analytics, remote error reporting, or LLM call.
+Envidence keeps what it records on the machine that recorded it. There is no account, no sync, no telemetry, no
+crash reporting and no update check.
 
-The CLI and dashboard do not contact a remote service. Network activity can only happen in two cases:
+It never contacts a server itself. The network is only used when:
+- a command you run through `evd run` uses it, or
+- `evd restore --apply` installs an npm package or VS Code extension.
 
-- A command you run with `evd watch` uses the network.
-- `evd rollback --apply` runs a package manager that downloads a package or extension.
+## The store
 
-This page describes what Envidence stores, why it stores it, and how to remove it.
-
-## The local store
-
-The store is a directory:
+Everything is in one folder:
 
 ```text
 <store>/
-  config.json          redaction level, collector switches, retention, salt
-  db.sqlite            snapshots, runs, cases, baselines, rollbacks, events
-  objects/             gzip-compressed, content-addressed snapshot and config blobs
-  logs/                local operational logs
+  config.json   settings, and the random salt used to hash secrets
+  db.sqlite     snapshots, runs, failures, tags, restores and a log of what Envidence did
+  objects/      compressed snapshot data and saved copies of config files
+  logs/         reserved for local logs
 ```
 
-The default location is:
+The default is `%LOCALAPPDATA%\Envidence` on Windows and `$XDG_DATA_HOME/envidence` (usually
+`~/.local/share/envidence`) on macOS and Linux. Set `ENVIDENCE_HOME` or pass `--store <folder>` to use another.
 
-- Windows: `%LOCALAPPDATA%\Envidence`
-- macOS and Linux: `$XDG_DATA_HOME/envidence` or `~/.local/share/envidence`
+On macOS and Linux the folder is readable only by your user and `config.json` only by you. On Windows the default
+folder is inside your own profile.
 
-To keep evidence inside a project, set `ENVIDENCE_HOME=./.envidence` or pass `--store <path>` to a command. Both options change the base directory used by that command.
+Reports and exports are separate files written where you choose.
 
-A report created with `evd report` is a separate HTML file written wherever you choose. Reports are self-contained: styles, scripts, data, and images are inline. There are no external fonts, scripts, images, or tracking pixels.
+## What a snapshot holds
 
-## What a snapshot contains
+| Data            | Examples                                                                                                                    | Notes                            |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| Host            | computer name, user name, OS, build, architecture, time zone, uptime                                                        |                                  |
+| Env vars        | names and values, user and machine level on Windows, and the current terminal                                               | secret-looking values are hashed |
+| PATH            | entries in order, duplicates, folders that do not exist                                                                     | order matters                    |
+| Tools           | Node, npm, Python, Rust, .NET, Go, Java, Git, PowerShell and others                                                         | version and which file runs      |
+| Global packages | npm, pip, cargo, dotnet, VS Code extensions                                                                                 | names and versions               |
+| Windows system  | services, startup items, scheduled tasks, installed programs, updates, WSL                                                  | full snapshots on Windows only   |
+| Network         | listening ports and the process behind each, DNS, proxy, hosts file                                                         |                                  |
+| Config files    | git, npm, cargo, pip, shell profiles, VS Code settings and a few others                                                     | stored with secrets removed      |
+| Project         | manifest and lockfile hashes, scripts, dependency names, env var names used, ports, Compose services, git branch and commit | no source text                   |
 
-A full snapshot can contain:
+Collectors only read. A collector that fails is noted in the snapshot and left out of comparisons.
 
-| Data | Examples | Notes |
-|---|---|---|
-| Host identity | Hostname, username, OS, build, architecture, timezone, uptime, clock | Needed to make evidence meaningful |
-| Environment | User, machine, and effective variable names and values | Secret-like names are hashed |
-| PATH | User, machine, and effective entries, order, duplicates, missing directories | Order is evidence |
-| Tools and runtimes | Node, npm, Python, pip, Rust, .NET, Go, Java, PowerShell, Git | Versions and resolved paths |
-| Global packages | npm, pip, cargo, dotnet, VS Code; optional winget, choco, and scoop | Names and versions |
-| Services, startup, tasks | Names, state, start mode, executable paths, commands | Windows full profile; admin access may be needed for some fields |
-| Network and ports | Listeners, owning process and path, DNS, proxy settings, hosts entries | Bounded and normalized |
-| Config files | Selected Git, npm, Cargo, shell, editor, and tool files | Content is redacted and hashed |
-| Shell | Shell type, profile paths and hashes, execution policy | Does not store full profile content for arbitrary shells |
-| Disks, time, WSL | Capacity, free space, clock, distribution names and state | Volatile facts are labeled |
-| Project metadata | Manifests, lockfile hashes, scripts, dependency names, environment key names, references, likely ports, Compose services, Git branch and commit details | Bounded; source text is not stored |
+## Secrets
 
-Collectors use read-only queries. Full-only collectors can be disabled in `config.json`. A collector failure becomes a warning; it does not crash the snapshot.
+Envidence treats a value as secret when its name looks like one (it contains `TOKEN`, `SECRET`, `PASSWORD`,
+`API_KEY`, `AUTH`, `CREDENTIAL`, `DSN`, `WEBHOOK` and similar) or when the value has a known shape: GitHub, GitLab,
+npm, Stripe, OpenAI, Anthropic, Slack, Google and AWS keys, JWTs, private keys, Slack and Discord webhooks, and
+passwords inside URLs such as `postgres://user:pass@host`.
+- **Env vars.** Only a salted SHA-256 hash and the length are stored. That is enough to notice that a token
+  changed. The salt is random per store, but it sits in the same folder, so a short or guessable value can still
+  be found by trying candidates.
+- **Config files.** Lines that assign a secret-looking key, and any known secret shape, are replaced with
+  `<redacted>` in the saved copy. A file that needed this is marked as not restorable. Files over 256 KiB and binary
+  files are hashed but not saved.
+- **Command lines and output.** Known secret shapes are replaced before they are stored.
 
-## Environment values and secrets
+Your own formats can be added as regular expressions:
 
-Envidence stores environment variable names and, for ordinary variables, their values. Values whose names look secret-like are handled differently:
+```sh
+evd config set secretPatterns '["^ACME_", "acme_[a-z0-9]{32}"]'
+```
 
-- The raw value is not stored.
-- A salted SHA-256 hash is stored so changes can still be detected.
-- A short masked preview is stored for recognition. Values longer than four characters show the first two and last two characters. Values of four characters or fewer show `****`.
-- The salt is generated per store in `config.json`. It is not a secret from a local process that can read the store, and low-entropy values can be guessed from hashes. Treat the store as sensitive even when obvious tokens are hashed.
-
-The name check is heuristic. It catches names containing forms such as `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, `AUTH`, `CREDENTIAL`, `PRIVATE_KEY`, `SESSION`, and `COOKIE`. A secret stored in a variable with an ordinary name, such as `FOO=ghp_...`, is not automatically hashed because of the name. Known token shapes and URL credentials are stripped from reports, but the original snapshot value may remain in the store.
-
-Use a secret manager, not environment variables, for high-value secrets. `evd why`, `evd diff`, and the dashboard can display masked previews and before and after values. Reports replace secret-marked values with `<redacted>`.
-
-## Config files
-
-Only a fixed candidate set is read: Git config, `.npmrc`, Cargo config, shell profiles, `.editorconfig`, pip config, VS Code user settings and keybindings, the hosts file, and a handful of project-local tool configs. Envidence is not a general file crawler.
-
-For a readable config file up to 256 KiB:
-
-- Secret-looking assignment lines are replaced with `<redacted>`.
-- Known token shapes such as GitHub, npm, OpenAI-style `sk-`, AWS, Slack, bearer and basic auth, URL credentials, and PEM private keys are stripped.
-- The redacted text is stored as a gzipped blob.
-- A hash of the original file is stored.
-- Files that needed redaction are marked `restorable: false`.
-
-Binary files and files over 256 KiB are hashed but their content is not stored. Missing files are recorded without reading them. Config paths are limited to the candidate list, so SSH private keys, cloud credential directories, browser profiles, cookies, and keychains are not collected as config files.
-
-Redaction is best effort. A secret in an unusual format, an inline value the patterns do not recognize, or a secret embedded in a command can remain. Review the store and reports before sharing them.
-
-## Project scanning
-
-Project collection is scoped to the current project root. It stores:
-
-- Manifest and lockfile hashes, not full contents.
-- `package.json` dependency names and scripts, with known secret shapes in scripts redacted.
-- Environment variable key names from `.env*` files, plus a `PORT`-style value when needed for port inference.
-- Environment variable references and line numbers from source files, not source text.
-- Likely local ports, Compose service definitions, and config-file hashes.
-
-The scan skips `node_modules`, `.git`, `dist`, `build`, and other dependency or output directories. It does not read personal document folders or browser profile data.
+A secret in a variable with an ordinary name and no recognisable shape is stored as it is. Use a secret manager
+for anything valuable.
 
 ## Command output
 
-`evd watch` stores the command, its arguments, exit code, timestamps, and bounded tails of stdout and stderr. Output can contain paths, usernames, internal hostnames, or secrets printed by the command. Known token shapes are removed by report redaction. If you do not want output retained, use the default bounded capture and do not pass `--capture-output`.
+`evd run` stores the command line, exit code, timing, and the last 8 KB of stdout and stderr, or 256 KB with
+`--capture-output`. Secrets are removed by pattern first. Output can still contain paths, user names and internal
+host names.
 
-Closing a case does not delete the underlying run. Commands that print secrets should not be run under `evd watch` unless you accept that risk.
+## Project scanning
 
-Startup entries, service paths, scheduled-task commands, package names, and process paths are stored because they are part of the machine state. Commands can contain inline credentials. Reports redact recognized secret shapes and paths; the store itself is not encrypted.
+The scan stays inside the project folder. It stores hashes of manifests and lockfiles, dependency names and
+scripts, env var names from `.env` files, and which env var names the source refers to, with line numbers. It
+does not store source text. `node_modules`, `.git`, `dist`, `build` and similar folders are skipped.
 
-## Network and third parties
+## Reports and exports
 
-- No telemetry endpoint, crash reporter, update check, analytics SDK, CDN, remote font, or remote image.
-- No LLM or network-based inference.
-- No package publishing or account login from the CLI.
-- `evd report --open` and `evd ui` open a local browser page. The report and dashboard are served from your machine.
-- `evd rollback --apply` may run package managers. Their downloads and lifecycle scripts are outside Envidence's control.
+`evd report` writes one HTML file with everything inline. The default redaction removes secrets, your home
+folder, the computer and user name, and public IP addresses. `--redact strict` also removes paths, branch names and
+project names. `--redact none` keeps them, says so at the top, and still removes secrets.
 
-## Retention and deletion
+`evd export` writes tool versions, package versions and env var names. Env values are replaced with a short hash
+so two exports can be compared. That hash is not salted, so a guessable value can be recovered from it. Secret
+values only say that they are set.
 
-`config.json` defaults to keeping 50 snapshots and snapshots younger than 30 days. Pinned snapshots, baselines, snapshots referenced by runs or cases, and safety snapshots are protected from pruning.
+## Deleting
 
-```sh
-evd prune
-evd prune --keep 30 --days 14 --yes
-```
+`evd gc` deletes old snapshots according to `retention.keep` (50) and `retention.olderThanDays` (30). It only
+lists what it would delete until you add `--yes`. Tagged snapshots, snapshots used by a run or failure, and
+safety snapshots from restores are kept.
 
-`evd prune` is a dry run unless you pass `--yes`.
-
-To delete the entire local evidence store:
+To delete everything, delete the store folder:
 
 ```powershell
-# Windows, project-local store
-Remove-Item -Recurse -Force ./.envidence
-
-# Default store
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Envidence"
 ```
 
 ```sh
-# macOS and Linux
-rm -rf ./.envidence
 rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/envidence"
 ```
 
-Generated reports are ordinary files. Delete them separately. Deleting the store is irreversible and removes the evidence needed for `evd why`, `evd case show`, and rollback.
-
-## Sharing a report
-
-Use `standard` or `strict` redaction:
-
-```sh
-evd report --case CASE-... --out case.html --redact strict
-```
-
-`none` is for local viewing. It keeps paths, host and user names, project identifiers, and non-secret values. Even with `none`, secret-marked values and recognized token shapes are redacted, but that is not a guarantee that the report contains no sensitive information.
-
-Read [Security](SECURITY.md) before sharing a report outside your machine.
+If you installed the shell hook, `evd hook uninstall` removes it from your profile. Reports and exports are normal
+files and have to be deleted separately.

@@ -1,18 +1,20 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { FakeEnvironmentAdapter, RealEnvironmentAdapter } from "../src/core/adapters.js";
 import { ensureConfig } from "../src/core/config.js";
 import { DEMO_CASE_ID, DEMO_POST_SNAPSHOT, seedDemo } from "../src/core/demo.js";
-import { FakeEnvironmentAdapter, RealEnvironmentAdapter } from "../src/core/adapters.js";
 import {
   applyRollbackPlan,
   buildRollbackPlan,
+  canApplyAutomatically,
   generateRollbackScript,
   invertRollbackPlan,
+  isUndoPlan,
   preflightPlan,
 } from "../src/core/rollback.js";
 import { Store } from "../src/core/store.js";
-import type { Snapshot } from "../src/core/types.js";
+import type { RollbackAction, RollbackPlan, Snapshot } from "../src/core/types.js";
 import { sha256 } from "../src/core/util.js";
 
 const roots: string[] = [];
@@ -53,10 +55,7 @@ describe("rollback planner", () => {
       expect(plan.caseId).toBe(DEMO_CASE_ID);
       expect(plan.targetSnapshot).toBe("SNAP-11A00001");
       expect(plan.currentSnapshot).toBe(DEMO_POST_SNAPSHOT);
-      expect(plan.actions.map((action) => action.type)).toEqual([
-        "path.set",
-        "npm.install",
-      ]);
+      expect(plan.actions.map((action) => action.type)).toEqual(["path.set", "npm.install"]);
       expect(plan.actions[0]?.reversible).toBe(true);
       expect(plan.actions[1]?.payload.to).toBe("5.9.2");
 
@@ -126,14 +125,26 @@ describe("rollback planner", () => {
       const after = "registry=https://registry.example.test/\n";
       writeFileSync(file, after, "utf8");
 
-      const target = cloneSnapshot(base, "SNAP-TESTCFG1", Date.now() - 3_600_000, {
-        path: file,
-        content: before,
-      }, store);
-      const current = cloneSnapshot(base, "SNAP-TESTCFG2", Date.now() - 1_000, {
-        path: file,
-        content: after,
-      }, store);
+      const target = cloneSnapshot(
+        base,
+        "SNAP-TESTCFG1",
+        Date.now() - 3_600_000,
+        {
+          path: file,
+          content: before,
+        },
+        store,
+      );
+      const current = cloneSnapshot(
+        base,
+        "SNAP-TESTCFG2",
+        Date.now() - 1_000,
+        {
+          path: file,
+          content: after,
+        },
+        store,
+      );
       store.saveSnapshot(target);
       store.saveSnapshot(current);
 
@@ -147,18 +158,77 @@ describe("rollback planner", () => {
 
       const adapter = new RealEnvironmentAdapter(store);
       expect(await preflightPlan(plan, adapter)).toEqual([]);
-      const applied = await applyRollbackPlan(plan, adapter);
+      const applied = await applyRollbackPlan(plan, adapter, { home: root });
       expect(applied.status).toBe("applied");
       expect(readFileSync(file, "utf8")).toBe(before);
 
       const inverse = invertRollbackPlan(plan);
       expect(await preflightPlan(inverse, adapter)).toEqual([]);
-      const undone = await applyRollbackPlan(inverse, adapter);
+      const undone = await applyRollbackPlan(inverse, adapter, { home: root });
       expect(undone.status).toBe("applied");
       expect(readFileSync(file, "utf8")).toBe(after);
     } finally {
       store.close();
     }
+  });
+});
+
+describe("restore stays in user scope", () => {
+  const action = (type: RollbackAction["type"], payload: Record<string, unknown>, requiresAdmin = false) =>
+    ({
+      id: "ACT-01",
+      type,
+      title: type,
+      category: "env",
+      requiresAdmin,
+      reversible: true,
+      payload,
+    }) as unknown as RollbackAction;
+
+  it("allows user env, user PATH, npm and VS Code changes", () => {
+    expect(canApplyAutomatically(action("env.set", { scope: "user", name: "X" })).ok).toBe(true);
+    expect(canApplyAutomatically(action("path.set", { scope: "user" })).ok).toBe(true);
+    expect(canApplyAutomatically(action("npm.install", { name: "typescript" })).ok).toBe(true);
+    expect(canApplyAutomatically(action("vscode.uninstall", { name: "a.b" })).ok).toBe(true);
+  });
+
+  it("refuses machine scope, admin rights and system services", () => {
+    expect(canApplyAutomatically(action("env.set", { scope: "machine", name: "X" })).ok).toBe(false);
+    expect(canApplyAutomatically(action("path.set", { scope: "machine" })).ok).toBe(false);
+    expect(canApplyAutomatically(action("npm.install", { name: "x" }, true)).ok).toBe(false);
+    expect(canApplyAutomatically(action("service.set", { name: "x" })).ok).toBe(false);
+  });
+
+  it("only restores config files inside the home folder", () => {
+    const home = path.resolve("/home/dev");
+    const inside = action("config.restore", { scope: "user", path: path.join(home, ".npmrc") });
+    const outside = action("config.restore", { scope: "user", path: path.resolve("/etc/hosts") });
+    const sneaky = action("config.restore", {
+      scope: "user",
+      path: path.join(home, "..", "other", ".npmrc"),
+    });
+    expect(canApplyAutomatically(inside, home).ok).toBe(true);
+    expect(canApplyAutomatically(outside, home).ok).toBe(false);
+    expect(canApplyAutomatically(sneaky, home).ok).toBe(false);
+  });
+
+  it("skips a machine-wide step during apply and touches nothing", async () => {
+    const adapter = new FakeEnvironmentAdapter();
+    adapter.paths.set("machine", ["C:\\old"]);
+    const plan = {
+      id: "RB-TEST",
+      createdAt: Date.now(),
+      caseId: null,
+      runId: null,
+      targetSnapshot: null,
+      currentSnapshot: null,
+      actions: [action("path.set", { scope: "machine", from: ["C:\\old"], to: ["C:\\new"] })],
+      manual: [],
+    } as unknown as RollbackPlan;
+    const result = await applyRollbackPlan(plan, adapter);
+    expect(result.log[0]?.status).toBe("skipped");
+    expect(adapter.calls).toEqual([]);
+    expect(await adapter.getPath("machine")).toEqual(["C:\\old"]);
   });
 });
 
@@ -191,3 +261,73 @@ function cloneSnapshot(
     ],
   };
 }
+
+describe("undo plans", () => {
+  const plan: RollbackPlan = {
+    id: "RB-TEST",
+    createdAt: 0,
+    caseId: null,
+    runId: null,
+    targetSnapshot: "SNAP-A",
+    currentSnapshot: "SNAP-B",
+    actions: [],
+    manual: [],
+    warnings: [],
+  };
+
+  it("point back at the restore they reverse, and are not picked up by a later undo", () => {
+    const inverse = invertRollbackPlan(plan);
+    expect(inverse.undoOf).toBe("RB-TEST");
+    expect(inverse.manual).toEqual([]);
+    expect(isUndoPlan(inverse)).toBe(true);
+    expect(isUndoPlan(plan)).toBe(false);
+    expect(
+      isUndoPlan({
+        ...plan,
+        warnings: ["Inverse of rollback RB-OLD. Preconditions are checked before apply."],
+      }),
+    ).toBe(true);
+  });
+});
+
+describe("empty env vars", () => {
+  const unsetPlan: RollbackPlan = {
+    id: "RB-EMPTY",
+    createdAt: 0,
+    caseId: null,
+    runId: null,
+    targetSnapshot: "SNAP-A",
+    currentSnapshot: "SNAP-B",
+    actions: [
+      {
+        id: "ACT-01",
+        type: "env.unset",
+        title: "Unset user environment variable DEMO_EMPTY",
+        description: "",
+        category: "env",
+        reversible: true,
+        requiresAdmin: false,
+        signature: "CHG-EMPTY",
+        payload: { scope: "user", name: "DEMO_EMPTY", from: "", to: null },
+      } as RollbackAction,
+    ],
+    manual: [],
+    warnings: [],
+  };
+
+  it("count as unset when checking a plan", async () => {
+    const adapter = new FakeEnvironmentAdapter();
+    expect(await preflightPlan(unsetPlan, adapter)).toEqual([]);
+  });
+
+  it("are deleted with a real null in PowerShell scripts", () => {
+    const { store } = seededStore();
+    try {
+      const script = generateRollbackScript(unsetPlan, store, "powershell");
+      expect(script).toContain("[NullString]::Value");
+      expect(script).not.toMatch(/SetEnvironmentVariable\([^)]*\$null/);
+    } finally {
+      store.close();
+    }
+  });
+});

@@ -1,0 +1,75 @@
+/*
+ * Envidence brand tokens. This file is the only place these values are defined.
+ * scripts/sync-brand.mjs copies it into the docs site and into src/core/brand.ts
+ * for the HTML report. Edit here, then run: npm run sync:brand
+ */
+:root {
+  color-scheme: light;
+  --paper: #f5f2ea;
+  --paper-raised: #ece7dc;
+  --paper-sunk: #e3ddd0;
+  --rule: #dcd5c7;
+  --ink: #1b1a17;
+  --ink-soft: #3f3c36;
+  --muted: #66625a;
+  --accent: #0f766e;
+  --accent-ink: #f0fdfa;
+  --accent-soft: #d5ebe6;
+  --add: #2f7d4f;
+  --remove: #b42318;
+  --change: #9a6100;
+  --add-soft: #e1eedf;
+  --remove-soft: #f6e0da;
+  --change-soft: #f3e6c8;
+  --code-bg: #1b1a17;
+  --code-ink: #ece7dc;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace;
+  --radius: 6px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #141311;
+  --paper-raised: #1d1b18;
+  --paper-sunk: #0e0d0c;
+  --rule: #302d28;
+  --ink: #ece7dc;
+  --ink-soft: #cfc8ba;
+  --muted: #9a948a;
+  --accent: #5eead4;
+  --accent-ink: #0b2e2a;
+  --accent-soft: #17312d;
+  --add: #7bc690;
+  --remove: #f2836f;
+  --change: #e3b55a;
+  --add-soft: #1a2a1e;
+  --remove-soft: #33191440;
+  --change-soft: #30261440;
+  --code-bg: #0e0d0c;
+  --code-ink: #ece7dc;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #141311;
+    --paper-raised: #1d1b18;
+    --paper-sunk: #0e0d0c;
+    --rule: #302d28;
+    --ink: #ece7dc;
+    --ink-soft: #cfc8ba;
+    --muted: #9a948a;
+    --accent: #5eead4;
+    --accent-ink: #0b2e2a;
+    --accent-soft: #17312d;
+    --add: #7bc690;
+    --remove: #f2836f;
+    --change: #e3b55a;
+    --add-soft: #1a2a1e;
+    --remove-soft: #33191440;
+    --change-soft: #30261440;
+    --code-bg: #0e0d0c;
+    --code-ink: #ece7dc;
+  }
+}

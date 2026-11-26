@@ -1,121 +1,111 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
-import { printChanges } from "../cli/format.js";
-import { diffSnapshots } from "../core/diff.js";
-import type { Category, Change } from "../core/types.js";
-import { formatRelativeTime } from "../core/util.js";
+import { capture } from "../cli/capture.js";
+import type { CliContext } from "../cli/context.js";
+import { withContext } from "../cli/context.js";
+import { describeSnapshot } from "../cli/explain.js";
+import { compareSnapshots } from "../core/diff.js";
+import type { Category, Snapshot } from "../core/types.js";
+import { printStatus } from "./status.js";
 
 type DiffOptions = {
   category?: string;
   all?: boolean;
   search?: string;
-  limit: string;
+  stat?: boolean;
+  short?: boolean;
+  exitCode?: boolean;
 };
 
 export function registerDiff(program: Command): void {
   program
     .command("diff")
-    .description("Compare two snapshots (defaults to the last two)")
-    .argument("[a]", "older snapshot ID, prefix, label, or latest")
-    .argument("[b]", "newer snapshot ID, prefix, label, or latest")
-    .option("--category <category>", "filter by category (comma-separated)")
-    .option("--all", "include volatile/background changes")
-    .option("--search <text>", "filter change labels, paths, and summaries")
-    .option("--limit <n>", "maximum changes to print", "60")
-    .action(async (a: string | undefined, b: string | undefined, options: DiffOptions, command: Command) => {
-      await withContext(command, async (context) => {
-        const { before, after } = resolvePair(context.store, a, b);
-        const allChanges = diffSnapshots(before, after, {
-          config: context.config,
-          project: after.project ?? before.project,
-        });
-        let changes = allChanges;
-        if (!options.all) changes = changes.filter((change) => !change.volatile);
-        if (options.category) {
-          const categories = options.category.split(",").map((item) => item.trim().toLowerCase());
-          changes = changes.filter((change) => categories.includes(change.category));
-        }
-        if (options.search) {
-          const needle = options.search.toLowerCase();
-          changes = changes.filter((change) =>
-            `${change.label} ${change.path} ${change.summary}`.toLowerCase().includes(needle),
+    .description("Compare snapshots. No arguments: your last save against the machine right now")
+    .argument("[from]", "snapshot to compare from: an ID, a label, last, good, latest, or prev")
+    .argument("[to]", "snapshot to compare to (default: the machine right now)")
+    .option("--category <list>", "only these categories, comma separated (packages,path,env,...)")
+    .option("--search <text>", "only changes whose name or value contains this text")
+    .option("--all", "include background changes")
+    .option("--stat", "print counts per category only")
+    .option("-s, --short", "one line per change")
+    .option("--exit-code", "exit with 1 when there are differences")
+    .addHelpText(
+      "after",
+      `
+Examples:
+  evd diff                 last save vs now
+  evd diff good            your good tag vs now
+  evd diff prev latest     the two newest snapshots
+  evd diff SNAP-1A2B --stat`,
+    )
+    .action(
+      async (from: string | undefined, to: string | undefined, options: DiffOptions, command: Command) => {
+        await withContext(command, async (context) => {
+          const before = context.store.getSnapshot(
+            from ?? (context.store.latestSavedSnapshotMeta() ? "last" : "latest"),
           );
-        }
-        const summary = summarize(changes);
-        if (context.json) {
-          printJson({
-            from: context.store.getSnapshotMeta(before.id),
-            to: context.store.getSnapshotMeta(after.id),
-            summary,
-            changes,
+          const after = to ? context.store.getSnapshot(to) : await readNow(context, before);
+          const comparison = compareSnapshots(before, after, {
+            config: context.config,
+            project: after.project ?? before.project,
           });
-          return;
-        }
-        context.logger.header(
-          `${before.id} ${pc.dim(formatRelativeTime(Date.parse(before.createdAt) || 0))} → ${after.id} ${pc.dim(formatRelativeTime(Date.parse(after.createdAt) || 0))}`,
-        );
-        const volatileHint = options.all ? "" : ` ${pc.dim("(volatile changes hidden; use --all)")}`;
-        context.logger.raw(
-          `  ${changes.length} change${changes.length === 1 ? "" : "s"}${volatileHint}`,
-        );
-        if (changes.length === 0) {
-          context.logger.blank();
-          context.logger.info("No machine changes detected between these snapshots.");
-          context.logger.raw(pc.dim("  Git protects your code. Envidence protects the machine."));
-          return;
-        }
-        context.logger.raw(
-          `  ${Object.entries(summary)
-            .map(([category, count]) => `${category} ${pc.dim(String(count))}`)
-            .join(" · ")}`,
-        );
-        context.logger.blank();
-        printChanges(context, changes, {
-          limit: Number.parseInt(options.limit, 10) || 60,
-          showOrigin: true,
-          showVolatile: options.all,
+          let changes = comparison.changes;
+          if (options.category) {
+            const wanted = new Set(options.category.split(",").map((item) => item.trim().toLowerCase()));
+            changes = changes.filter((change) => wanted.has(change.category));
+          }
+          if (options.search) {
+            const needle = options.search.toLowerCase();
+            changes = changes.filter((change) =>
+              `${change.label} ${change.path} ${change.summary}`.toLowerCase().includes(needle),
+            );
+          }
+          const filtered = { ...comparison, changes };
+          const title = `${describeSnapshot(context.store, before)}  ->  ${to ? describeSnapshot(context.store, after) : "now"}`;
+
+          if (options.stat && !context.json) {
+            printStat(context, title, options.all ? changes : changes.filter((change) => !change.volatile));
+            if (options.exitCode && changes.some((change) => !change.volatile)) process.exitCode = 1;
+            return;
+          }
+          const count = printStatus(context, before, after, filtered, {
+            all: options.all,
+            short: options.short,
+            title,
+          });
+          if (options.exitCode && count > 0) process.exitCode = 1;
         });
-      });
-    });
+      },
+    );
 }
 
-function resolvePair(
-  store: {
-    listSnapshots: (limit?: number) => Array<{ id: string }>;
-    latestSnapshotId: () => string | null;
-    getSnapshot: (ref: string) => import("../core/types.js").Snapshot;
-  },
-  a?: string,
-  b?: string,
-): { before: import("../core/types.js").Snapshot; after: import("../core/types.js").Snapshot } {
-  if (a && b) {
-    return { before: store.getSnapshot(a), after: store.getSnapshot(b) };
-  }
-  if (a) {
-    const before = store.getSnapshot(a);
-    const after = b ? store.getSnapshot(b) : store.getSnapshot("latest");
-    if (before.id === after.id) {
-      const previous = store.listSnapshots(2)[1];
-      if (!previous) throw new Error("Need two snapshots to diff.");
-      return { before: store.getSnapshot(previous.id), after };
-    }
-    return { before, after };
-  }
-  const snapshots = store.listSnapshots(2);
-  if (snapshots.length < 2) {
-    throw new Error("Need at least two snapshots. Run `evd snap` or `evd watch -- <command>` first.");
-  }
-  const latest = snapshots[0];
-  const previous = snapshots[1];
-  if (!latest || !previous) throw new Error("Need two snapshots to diff.");
-  return { before: store.getSnapshot(previous.id), after: store.getSnapshot(latest.id) };
+async function readNow(context: CliContext, reference: Snapshot): Promise<Snapshot> {
+  const { snapshot } = await capture(context, { profile: reference.profile, trigger: "status" });
+  return snapshot;
 }
 
-function summarize(changes: Change[]): Partial<Record<Category, number>> {
-  const summary: Partial<Record<Category, number>> = {};
+function printStat(
+  context: CliContext,
+  title: string,
+  changes: Array<{ category: Category; kind: string }>,
+): void {
+  context.logger.raw(title);
+  if (changes.length === 0) {
+    context.logger.raw(`  ${pc.green("No differences.")}`);
+    return;
+  }
+  const rows = new Map<string, { added: number; removed: number; changed: number }>();
   for (const change of changes) {
-    summary[change.category] = (summary[change.category] ?? 0) + 1;
+    const row = rows.get(change.category) ?? { added: 0, removed: 0, changed: 0 };
+    if (change.kind === "added") row.added += 1;
+    else if (change.kind === "removed") row.removed += 1;
+    else row.changed += 1;
+    rows.set(change.category, row);
   }
-  return summary;
+  for (const [category, row] of [...rows.entries()].sort()) {
+    context.logger.raw(
+      `  ${category.padEnd(10)} ${pc.green(`+${row.added}`)} ${pc.red(`-${row.removed}`)} ${pc.yellow(`~${row.changed}`)}`,
+    );
+  }
+  context.logger.raw(pc.dim(`  ${changes.length} total`));
 }

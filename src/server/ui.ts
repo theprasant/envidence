@@ -1,27 +1,17 @@
-import { timingSafeEqual, randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureConfig } from "../core/config.js";
+import { compareSnapshots } from "../core/diff.js";
 import { fingerprintSnapshot } from "../core/fingerprint.js";
-import { buildReportData, renderReportHtml, type ReportRedaction } from "../core/report.js";
-import { diffSnapshots } from "../core/diff.js";
-import { RealEnvironmentAdapter } from "../core/adapters.js";
-import { applyRollbackPlan, buildRollbackPlan, parseOnly, preflightPlan } from "../core/rollback.js";
-import { explainRun } from "../core/run.js";
+import { buildReportData, type ReportRedaction, renderReportHtml } from "../core/report.js";
+import { buildRollbackPlan, canApplyAutomatically, parseOnly } from "../core/rollback.js";
+import { explainRun, machineChanges, refreshOldCases } from "../core/run.js";
 import { createSnapshot } from "../core/snapshot.js";
 import { Store } from "../core/store.js";
-import type {
-  BaselineRecord,
-  CaseRecord,
-  Change,
-  Config,
-  RollbackPlan,
-  RollbackRecord,
-  RunRecord,
-  SnapshotMeta,
-} from "../core/types.js";
+import type { CaseRecord, Config, RunRecord } from "../core/types.js";
 
 export type UiServerOptions = {
   home: string;
@@ -39,23 +29,15 @@ export type UiServer = {
   close: () => Promise<void>;
 };
 
-type PlanCacheEntry = {
-  plan: RollbackPlan;
-  at: number;
-  used: boolean;
-};
-
-const PLAN_TTL_MS = 30 * 60_000;
-const BODY_LIMIT = 64 * 1024;
 const PACKAGE_VERSION = readPackageVersion();
 
 export async function startUiServer(options: UiServerOptions): Promise<UiServer> {
   const home = path.resolve(options.home);
   const config = ensureConfig(home);
   const store = new Store(home);
+  refreshOldCases(store, config);
   const token = options.token ?? randomBytes(24).toString("hex");
   const uiDir = path.resolve(options.uiDir ?? defaultUiDir());
-  const plans = new Map<string, PlanCacheEntry>();
 
   let server: Server | null = null;
   let port = 0;
@@ -65,7 +47,6 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServer>
     store,
     token,
     uiDir,
-    plans,
     getPort: () => port,
   });
   server = createServer((request, response) => {
@@ -109,10 +90,9 @@ function createHandler(context: {
   store: Store;
   token: string;
   uiDir: string;
-  plans: Map<string, PlanCacheEntry>;
   getPort: () => number;
 }): (request: IncomingMessage, response: ServerResponse) => Promise<void> {
-  const { store, config, token, uiDir, plans } = context;
+  const { token, uiDir } = context;
 
   return async (request, response) => {
     setSecurityHeaders(response);
@@ -171,7 +151,7 @@ function createHandler(context: {
         sendHtml(
           response,
           500,
-          "<!doctype html><meta charset=utf-8><body style=\"font:16px system-ui;padding:40px;max-width:780px;margin:auto\"><h1>Envidence UI is not built</h1><p>Run <code>npm run build:ui</code> and restart <code>evd ui</code>.</p></body>",
+          '<!doctype html><meta charset=utf-8><body style="font:16px system-ui;padding:40px;max-width:780px;margin:auto"><h1>Envidence UI is not built</h1><p>Run <code>npm run build:ui</code> and restart <code>evd ui</code>.</p></body>',
         );
       } else {
         sendJson(response, 404, { error: "Not found." });
@@ -193,15 +173,14 @@ async function handleApi(
     home: string;
     config: Config;
     store: Store;
-    plans: Map<string, PlanCacheEntry>;
   },
-  request: IncomingMessage,
+  _request: IncomingMessage,
   response: ServerResponse,
   pathname: string,
   url: URL,
   method: string,
 ): Promise<void> {
-  const { store, config, plans } = context;
+  const { store, config } = context;
   if (method === "GET" && pathname === "/api/bootstrap") {
     sendJson(response, 200, bootstrap(store, config, context.home));
     return;
@@ -227,15 +206,38 @@ async function handleApi(
   if (method === "GET" && pathname === "/api/diff") {
     const a = store.getSnapshot(url.searchParams.get("a") ?? "");
     const b = store.getSnapshot(url.searchParams.get("b") ?? "");
+    const comparison = compareSnapshots(a, b, { config, origin: "observed-during", project: b.project });
+    sendJson(response, 200, { a: a.id, b: b.id, ...comparison });
+    return;
+  }
+  if (method === "GET" && pathname === "/api/status") {
+    // Reads the machine now and compares it with the last save. Nothing is stored.
+    const lastMeta = store.latestSavedSnapshotMeta() ?? store.latestSnapshotMeta();
+    if (!lastMeta) {
+      sendJson(response, 200, { reference: null, changes: [], notCompared: [], checkedAt: Date.now() });
+      return;
+    }
+    const last = store.getSnapshot(lastMeta.id);
+    const started = Date.now();
+    const now = await createSnapshot({
+      store,
+      config,
+      cwd: process.cwd(),
+      profile: last.profile === "full" ? "full" : "fast",
+      trigger: "status",
+    });
+    const comparison = compareSnapshots(last, now, { config, project: now.project });
     sendJson(response, 200, {
-      a: a.id,
-      b: b.id,
-      changes: diffSnapshots(a, b, { config, origin: "observed-during" }),
+      reference: snapshotSummary(last),
+      checkedAt: Date.now(),
+      durationMs: Date.now() - started,
+      terminal: { reference: last.shell?.host ?? null, now: now.shell?.host ?? null },
+      ...comparison,
     });
     return;
   }
   if (method === "GET" && pathname === "/api/report") {
-    const redaction = parseReportRedaction(url.searchParams.get("redact"));
+    const redaction = parseReportRedaction(url.searchParams.get("redact") ?? config.redaction);
     const data = buildReportData(store, config, {
       caseRef: url.searchParams.get("case") ?? undefined,
       runRef: url.searchParams.get("run") ?? undefined,
@@ -260,95 +262,16 @@ async function handleApi(
       changeSignature: url.searchParams.get("change") ?? undefined,
       only: parseOnly(url.searchParams.get("only") ?? undefined),
     });
-    cleanupPlans(plans);
-    plans.set(plan.id, { plan, at: Date.now(), used: false });
-    sendJson(response, 200, { plan });
-    return;
-  }
-  if (method === "POST" && pathname === "/api/rollback/apply") {
-    const body = await readJsonBody(request);
-    const planId = typeof body.planId === "string" ? body.planId : "";
-    const confirmation = typeof body.confirmation === "string" ? body.confirmation : "";
-    if (confirmation !== "rollback") {
-      sendJson(response, 400, {
-        error: 'Confirmation is required. Send {"confirmation":"rollback"}.',
-      });
-      return;
-    }
-    const cached = plans.get(planId);
-    if (!cached || cached.used) {
-      sendJson(response, 409, {
-        error: "Preview a rollback plan in this session before applying it.",
-      });
-      return;
-    }
-    cached.used = true;
-    const plan = cached.plan;
-    let safety: SnapshotMeta | null = null;
-    if (config.rollback.safetySnapshot) {
-      const snapshot = await createSnapshot({
-        store,
-        config,
-        cwd: process.cwd(),
-        profile: "full",
-        trigger: "pre_rollback",
-        label: `Before dashboard rollback ${plan.id}`,
-      });
-      safety = store.saveSnapshot(snapshot, { durationMs: 0, pinned: true });
-    }
-    const record: RollbackRecord = {
-      id: plan.id,
-      createdAt: plan.createdAt,
-      caseId: plan.caseId,
-      runId: plan.runId,
+    sendJson(response, 200, {
       plan,
-      status: "planned",
-      safetySnapshot: safety?.id ?? null,
-      log: [],
-    };
-    const adapter = new RealEnvironmentAdapter(store);
-    const conflicts = await preflightPlan(plan, adapter);
-    if (conflicts.length > 0) {
-      record.status = "failed";
-      record.log = conflicts.map((conflict) => ({
-        actionId: conflict.actionId,
-        status: "failed" as const,
-        message: conflict.message,
-        at: Date.now(),
-      }));
-      store.saveRollback(record);
-      if (plan.caseId) store.setCaseRollback(plan.caseId, record.id);
-      store.logEvent("rollback.preflight_conflict", {
-        rollback: record.id,
-        conflicts: conflicts.map((conflict) => conflict.message),
-      });
-      sendJson(response, 409, { error: "Preconditions changed. No actions were applied.", conflicts, record });
-      return;
-    }
-    store.saveRollback(record);
-    const result = await applyRollbackPlan(plan, adapter);
-    record.status = result.status;
-    record.log = result.log;
-    store.saveRollback(record);
-    if (plan.caseId) store.setCaseRollback(plan.caseId, record.id);
-    store.logEvent("rollback.apply", {
-      rollback: record.id,
-      caseId: plan.caseId,
-      status: record.status,
-      safetySnapshot: safety?.id ?? null,
-      source: "ui",
+      automatic: plan.actions.filter((action) => canApplyAutomatically(action).ok).map((action) => action.id),
     });
-    sendJson(response, record.status === "applied" ? 200 : 500, { record });
     return;
   }
   sendJson(response, 404, { error: "Not found." });
 }
 
-function bootstrap(
-  store: Store,
-  config: Config,
-  home: string,
-): Record<string, unknown> {
+function bootstrap(store: Store, config: Config, home: string): Record<string, unknown> {
   const cases = store.listCases(100);
   const runs = store.listRuns(100);
   const snapshots = store.listSnapshots(100);
@@ -361,10 +284,9 @@ function bootstrap(
     try {
       const baselineSnapshot = store.getSnapshot(activeBaseline.snapshotId);
       const latestSnapshot = store.getSnapshot(latest.id);
-      baselineDrift = diffSnapshots(baselineSnapshot, latestSnapshot, {
-        config,
-        origin: "pre-existing",
-      }).filter((change) => !change.volatile).length;
+      baselineDrift = machineChanges(
+        compareSnapshots(baselineSnapshot, latestSnapshot, { config, origin: "pre-existing" }).changes,
+      ).length;
     } catch {
       baselineDrift = null;
     }
@@ -418,7 +340,6 @@ function bootstrap(
     product: {
       name: "Envidence",
       version: PACKAGE_VERSION,
-      tagline: "The black box for your dev machine.",
       schemaVersion: 1,
     },
     store: {
@@ -457,6 +378,13 @@ function caseDetail(store: Store, config: Config, ref: string): Record<string, u
     post: snapshotSummary(explanation.post),
     changes: explanation.changes,
     nonVolatileChanges: explanation.nonVolatileChanges,
+    during: explanation.during,
+    since: explanation.since,
+    notCompared: explanation.notCompared,
+    terminal: {
+      reference: explanation.reference.shell?.host ?? null,
+      run: explanation.pre.shell?.host ?? null,
+    },
     findings,
     project: explanation.post.project,
     host: explanation.post.host,
@@ -475,20 +403,23 @@ function snapshotDetail(store: Store, ref: string): Record<string, unknown> {
   const all = store.listSnapshots(500);
   const index = all.findIndex((candidate) => candidate.id === meta.id);
   const previous = index >= 0 && index + 1 < all.length ? all[index + 1] : null;
-  let changes: Change[] = [];
+  let comparison: ReturnType<typeof compareSnapshots> = { changes: [], notCompared: [] };
   if (previous) {
     try {
-      changes = diffSnapshots(store.getSnapshot(previous.id), snapshot, {
+      comparison = compareSnapshots(store.getSnapshot(previous.id), snapshot, {
         origin: "observed-during",
+        project: snapshot.project,
       });
     } catch {
-      changes = [];
+      // A damaged older snapshot should not break the page.
     }
   }
   return {
     meta,
     previous,
-    changes,
+    changes: comparison.changes,
+    notCompared: comparison.notCompared,
+    shell: snapshot.shell?.host ?? null,
     fingerprint: fingerprintSnapshot(snapshot).fingerprint,
     project: snapshot.project,
     host: snapshot.host,
@@ -575,13 +506,6 @@ function parseReportRedaction(input: string | null): ReportRedaction {
   return "standard";
 }
 
-function cleanupPlans(plans: Map<string, PlanCacheEntry>): void {
-  const cutoff = Date.now() - PLAN_TTL_MS;
-  for (const [id, entry] of plans) {
-    if (entry.at < cutoff) plans.delete(id);
-  }
-}
-
 function tokenMatches(expected: string, provided: string | string[] | undefined): boolean {
   const value = Array.isArray(provided) ? provided[0] : provided;
   if (!value) return false;
@@ -618,24 +542,6 @@ function sendHtml(response: ServerResponse, status: number, value: string): void
     "Cache-Control": "no-store",
   });
   response.end(body);
-}
-
-async function readJsonBody(request: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > BODY_LIMIT) throw new Error("Request body is too large.");
-    chunks.push(buffer);
-  }
-  if (chunks.length === 0) return {};
-  const text = Buffer.concat(chunks).toString("utf8");
-  const parsed = JSON.parse(text) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Expected a JSON object.");
-  }
-  return parsed as Record<string, unknown>;
 }
 
 function safeStaticPath(root: string, pathname: string): string | null {

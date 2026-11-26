@@ -1,119 +1,109 @@
-# Security
+# Security model
 
-Envidence reads machine state and can, with explicit confirmation, change selected parts of that state. This page describes the security model and the controls you should understand before using it on a work machine.
+Envidence reads a lot about your machine and can change a small part of it when you ask. This page says what it
+protects against, how, and what it does not try to protect against. To report a problem, see
+[SECURITY.md](../SECURITY.md) in the repository root.
 
-Envidence is not hardened for hostile multi-user hosts. It runs with your user privileges and treats the local store as sensitive data.
+It runs with your normal user rights and is not built for hostile multi-user machines.
 
-## Security goals
+## What it tries to guarantee
 
-1. **No silent exfiltration.** Evidence stays in a local store and in local report files.
-2. **No silent mutation.** Collection is read-only. Rollback defaults to a dry run. Real apply requires confirmation and a safety snapshot.
-3. **No accidental dashboard exposure.** The server binds to loopback, requires a per-session token, and rejects cross-origin browser writes.
-4. **No obvious secret leakage into reports.** Secret-marked values and recognized token shapes are redacted. Stronger levels remove paths and identifiers.
-5. **Honest evidence.** Findings are correlations, not proof. The tool separates changes seen during a command from changes that were already present.
+- Nothing leaves the machine unless you send a report or an export yourself. There are no network calls.
+- Reading is read only. Changes only happen through `evd restore --apply`, `evd undo` and `evd hook install`, each
+  of which you have to run on purpose.
+- The dashboard cannot be reached from another machine or from a website you visit.
+- Secrets that look like secrets do not end up readable in the store, a report or an export.
 
-## Threat model
+## In scope
 
-### In scope
+- A website trying to reach the local dashboard through DNS rebinding, a forged request or a guessed URL.
+- The dashboard being exposed by accident on a shared network.
+- A report posted to a public issue with secrets or machine names in it.
+- A restore applied to a machine that changed since the plan was made.
+- Malformed or path traversal requests against the local server.
 
-- A developer accidentally exposing the dashboard on a shared or untrusted network.
-- A malicious web page trying to reach the local dashboard through DNS rebinding, CSRF, or a guessed URL.
-- A report being attached to a public issue with secrets or machine identifiers in it.
-- A rollback being applied to a machine state that no longer matches the plan.
-- Path traversal or malformed requests against the local HTTP server.
+## Out of scope
 
-### Out of scope
+- A hostile program running as you, or an administrator. Either can read the store, the dashboard key and your
+  environment directly.
+- Malware, compromised dependencies, or someone with physical access.
+- What the commands you hand to `evd run` do. Envidence runs them as they are and does not sandbox them.
+- Encryption at rest. The store is protected by normal file permissions only.
 
-- A hostile process running as the same user, or an administrator, reading the store, token, terminal, or environment.
-- Malware, compromised dependencies, or malicious package lifecycle scripts.
-- Physical access or full-disk encryption.
-- Guarantees about commands that `evd watch` or `evd rollback --apply` deliberately run.
-- Multi-user isolation. The store is not encrypted or ACL-hardened beyond normal user profile permissions.
+## The dashboard
 
-The store is sensitive. It contains machine history, paths, usernames, command output, and possibly unrecognized secrets. Treat it like a local log archive, not public data.
+`evd ui` starts a Node HTTP server. It is read only: it can show a restore plan but cannot apply one. 1.0 had an
+apply endpoint that the interface never used. It was removed in 1.1 so that a stolen key cannot change the machine.
 
-## Dashboard controls
+| Control      | How                                                                                                                             |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Binding      | `127.0.0.1` only. There is no option to listen on another interface.                                                            |
+| Key          | 24 random bytes (48 hex characters), new every time the server starts                                                           |
+| Key delivery | In the URL fragment, which browsers do not send to servers. Moved to `sessionStorage` and removed from the address bar on load. |
+| API access   | Every `/api/` request needs the key in an `X-Envidence-Token` header, compared in constant time. Otherwise `401`.               |
+| Host check   | Only `127.0.0.1:<port>` and `localhost:<port>`. Anything else gets `421`, which stops DNS rebinding.                            |
+| Origin check | Any `POST` needs a matching `Origin` or gets `403`. There are no `POST` endpoints in 1.1.                                       |
+| Static files | Paths must stay inside the built UI folder. NUL bytes and malformed paths are rejected.                                         |
+| Headers      | Content security policy with `default-src 'self'`, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`  |
+| Rendering    | React escapes all text. Stored data is never rendered as HTML.                                                                  |
+| Storage      | Only the key, in `sessionStorage`. No cookies.                                                                                  |
 
-`evd ui` starts a Node HTTP server on `127.0.0.1` only. It does not accept a configurable public interface.
+The key is not a password. Anything that can read your terminal or your browser's session storage can use it.
+Stop the server with Ctrl+C when you are done.
 
-| Control | Implementation |
-|---|---|
-| Binding | Listens on `127.0.0.1` |
-| Session token | 24 random bytes, shown as 48 hex characters, generated for each server process |
-| Token delivery | URL fragment (`#token=...`), read once into `sessionStorage`, then removed from the visible hash |
-| API authentication | `X-Envidence-Token` header. A missing or wrong token returns `401` |
-| Token comparison | Length check plus `timingSafeEqual` |
-| Host allowlist | `127.0.0.1:<port>` and `localhost:<port>`. Other hosts receive `421` |
-| POST origin | Requires an `Origin` header that matches the loopback origin. Otherwise `403` |
-| Static files | Resolved paths must stay inside the built UI directory. Malformed or NUL paths are rejected |
-| Directory listing | Not served |
-| Security headers | CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` |
-| CSP | `default-src 'self'`. No remote scripts, fonts, images, or connections |
-| UI rendering | React escapes text. Raw evidence is rendered as text, not HTML |
-| Browser storage | Only the session token in `sessionStorage`. No cookies |
+## Restore and undo
 
-The token is not a password and is not encryption. Any process that can read the browser session storage or the terminal output can use it. The token is regenerated each time the server starts.
+- `evd restore` only prints a plan. `--script` writes every step to a PowerShell or bash script, chosen by the file
+  extension.
+- `--apply` only runs steps inside your own user account: user env vars and the user PATH, global npm packages,
+  VS Code extensions, and config files inside your home folder. Everything else, including machine env vars,
+  services, scheduled tasks, startup items, pip and cargo packages, and anything that needs administrator rights,
+  is skipped and left in the script. Envidence never asks for elevation.
+- Before applying it asks you to type `restore`, saves a full snapshot that is never cleaned up, and checks that
+  every value is still what the plan expects. If anything moved, it stops before changing anything.
+- `--yes` skips the question. It is never implied.
+- A config file whose saved copy had a secret removed is marked as not restorable, so a restore never writes the
+  stripped copy over your real file.
+- `evd undo` asks you to type `undo`, saves a snapshot, and reverses only a restore that has not been undone yet.
+- Installing or removing an npm package or VS Code extension runs that package's own code and may use the
+  network. Read the plan first.
 
-### Dashboard rollback endpoint
+## The shell hook
 
-The local server exposes a guarded apply endpoint for API clients. It requires the session token, a same-origin request, a plan created in the same server session, a single-use plan, and the literal confirmation `rollback`. It checks preconditions again immediately before mutation and takes a safety snapshot first.
+`evd hook install` adds a block between two marker comments to your PowerShell profile, `~/.bashrc` or
+`~/.zshrc`, after copying the profile to a backup. The block only runs `evd save --auto --quiet` in the background
+when you change into a folder with a project file. `evd hook print` shows it without installing, and
+`evd hook uninstall` removes exactly the marked block.
 
-The dashboard itself only previews and simulates plans and has no apply button. Apply from the CLI for the supported flow so that the plan, confirmation prompt, and safety snapshot stay in one place. If you build another local client, keep the confirmation gate and do not automate it.
+## Reports and exports
 
-## Rollback controls
+- A report is one HTML file with no outside references. Scripts, styles, data and the logo are inline.
+- `standard` redaction removes secrets, the home folder, the computer and user name, and public IP addresses.
+  `strict` also removes remaining paths, branch names, commit hashes, project and service names. `none` keeps
+  paths and names, says so in a banner at the top, and still removes secrets.
+- An export contains tool versions, package versions and env var names. Env values become a short unsalted hash,
+  so a guessable value can be recovered by someone who has the file. Secret ones only say that they are set.
 
-- `evd rollback` is a dry run by default. It prints the plan and can write a script.
-- `evd rollback --apply` prints the plan, asks for the literal word `rollback`, and then takes a full safety snapshot.
-- `--yes` skips the interactive prompt. It is an explicit non-interactive opt-in and is not implied by `--apply`.
-- Preconditions compare the current environment with the plan. A mismatch aborts before any action is applied.
-- Machine-scope services, environment variables, and tasks may need an elevated shell. Envidence does not auto-elevate or trigger a surprise UAC prompt.
-- `evd undo` asks for the literal word `undo` unless you pass `--yes`. It takes a safety snapshot and only reverses an applied rollback that has not already been undone.
-- Package-manager actions such as `npm install -g`, `pip install`, `cargo install`, and VS Code extension installs execute third-party code and may use the network. Review the plan first.
+Redaction works by name and by pattern. It will miss a secret with an ordinary name and an unusual shape. Read a
+report before you post it.
 
-Real rollback apply and undo change the machine. They have not been validated on a real machine for this release. Use a dry run and test on a disposable machine before relying on a rollback for important state.
+## What is collected
 
-## Report controls
+- Collectors only read. Config files come from a fixed list. `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`,
+  Docker credentials, browser data and keychains are never read.
+- Project scanning stops at `project.maxFiles` files and skips files over `project.maxBytes`. It does not follow
+  symlinks and skips dependency and build folders.
+- Env values that look secret, by name or by shape, are stored as a salted SHA-256 hash and a length. The salt is
+  random per store.
+- Command lines and output are stored with known secret shapes removed. Add your own with `secretPatterns`.
+- On macOS and Linux the store folder is limited to your user.
 
-- A report is one HTML file with inline CSS, JavaScript, data, and no remote references.
-- Standard redaction replaces home and project paths, host and user names, and public-looking IPs, and strips recognized token shapes.
-- Strict redaction also replaces project identifiers, branch and commit details, service names, Windows and POSIX paths, and long hex commit hashes.
-- Secret-marked values become `<redacted>` even with `--redact none`.
-- Reports over 3 MiB produce a warning.
-- The report footer and a visible banner at `none` tell the reader when the file is unredacted.
+The full list is in [PRIVACY.md](PRIVACY.md).
 
-Redaction is pattern-based and best effort. It cannot identify every possible secret, and `none` deliberately retains paths and ordinary values. Review the HTML before sharing it.
+## Known gaps
 
-## Collector boundaries
-
-- Collectors use read-only queries only.
-- Config collection is limited to a fixed candidate list. Sensitive directories such as `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, Docker credentials, browser cookie stores, and keychains are not collector candidates.
-- A secret-looking config line is replaced and the file is marked non-restorable. Envidence will not write a placeholder over your real config.
-- Project scanning is bounded by `project.maxFiles` and `project.maxBytes`, does not follow symlinks, and ignores vendor and output directories.
-- Environment values with secret-looking names are hashed with a per-store salt. A short masked preview is retained.
-- Collector warnings and errors are surfaced rather than swallowed. They can contain paths or command stderr, so treat them as local evidence.
-
-See [Privacy](PRIVACY.md) for the data inventory and deletion instructions.
-
-## Residual risks
-
-1. **Same-user access.** Run Envidence under your normal account and protect the store with normal OS permissions. Full-disk encryption is strongly recommended.
-2. **Terminal and browser exposure.** The dashboard URL and token may appear in terminal scrollback. Close the server when finished and avoid screen sharing with the token or a sensitive case open.
-3. **Local web attacks.** Loopback binding, Host checks, Origin checks, and a high-entropy header token reduce risk, but a compromised browser extension or a same-user process can still reach the server. Do not port-forward it.
-4. **Report sharing.** Even strict reports can contain unique machine details. Inspect the file, or generate a report with `--redact strict` before attaching it to a public issue.
-5. **Third-party commands.** `evd watch` runs exactly the command you give it. `evd rollback --apply` may run package managers. Envidence cannot sandbox those commands.
-6. **Windows administration.** Some collectors and rollback actions are incomplete without elevation. Do not run the whole tool elevated just to collect more. Prefer running only the specific action that needs it.
-7. **Unusual secrets.** Heuristics miss bespoke token formats, secrets in command arguments, and secrets in variables with ordinary names. Use a secret manager.
-
-## Security limitations
-
-- No encryption at rest for the SQLite database or blobs.
-- No signed reports or tamper-evident audit chain.
-- No OS keychain integration for the session token.
-- No remote authentication, TLS, or multi-user access control.
-- No guarantee that a report or snapshot is safe to publish.
-- No antivirus or binary inspection of collected executables.
-- No sandbox around watched commands.
-
-## Reporting a security issue
-
-Do not attach a store or unredacted report to a public issue. Share the smallest safe description with the maintainer, preferably with a synthetic reproduction. You can reach the maintainer through the contact listed in the package metadata.
+- No encryption at rest.
+- No signed reports or tamper-evident history.
+- No sandbox around the commands you run through it.
+- Secrets in variables with ordinary names and no recognisable shape are stored as they are.
+- Even a strict report can contain details that identify a machine. Read it first.

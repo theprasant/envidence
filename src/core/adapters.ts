@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { whichAll, runPowerShell, runProcess } from "./exec.js";
+import { runPowerShell, runProcess, whichAll } from "./exec.js";
 import type { Store } from "./store.js";
 import { isWindows, sha256 } from "./util.js";
 
@@ -34,11 +34,7 @@ export interface EnvironmentAdapter {
   getPath(scope: EnvScope): Promise<string[]>;
   setPath(scope: EnvScope, entries: string[]): Promise<void>;
   getPackageVersion(manager: RollbackPackageManager, name: string): Promise<string | null>;
-  installPackage(
-    manager: RollbackPackageManager,
-    name: string,
-    version: string | null,
-  ): Promise<void>;
+  installPackage(manager: RollbackPackageManager, name: string, version: string | null): Promise<void>;
   uninstallPackage(manager: RollbackPackageManager, name: string): Promise<void>;
   getFileHash(filePath: string): Promise<string | null>;
   readBlob(hash: string): Buffer | null;
@@ -77,6 +73,10 @@ export class RealEnvironmentAdapter implements EnvironmentAdapter {
         "Persistent environment changes are Windows-first in v1. Use the generated script in your shell profile.",
       );
     }
+    if (value === "") {
+      await this.unsetEnv(name, scope);
+      return;
+    }
     await this.powerShell(
       `[Environment]::SetEnvironmentVariable('${psQuote(name)}', '${psQuote(value)}', '${scope === "user" ? "User" : "Machine"}')`,
     );
@@ -87,7 +87,9 @@ export class RealEnvironmentAdapter implements EnvironmentAdapter {
       throw new Error("Persistent environment changes are not supported on POSIX in v1.");
     }
     await this.powerShell(
-      `[Environment]::SetEnvironmentVariable('${psQuote(name)}', $null, '${scope === "user" ? "User" : "Machine"}')`,
+      // PowerShell turns $null into "" for a string parameter, which leaves an empty variable behind.
+      // [NullString]::Value is a real null, so the variable is deleted.
+      `[Environment]::SetEnvironmentVariable('${psQuote(name)}', [NullString]::Value, '${scope === "user" ? "User" : "Machine"}')`,
     );
   }
 
@@ -102,19 +104,12 @@ export class RealEnvironmentAdapter implements EnvironmentAdapter {
     await this.setEnv("Path", entries.join(";"), scope);
   }
 
-  async getPackageVersion(
-    manager: RollbackPackageManager,
-    name: string,
-  ): Promise<string | null> {
+  async getPackageVersion(manager: RollbackPackageManager, name: string): Promise<string | null> {
     const packages = await this.loadPackages(manager);
     return packages.get(name.toLowerCase()) ?? null;
   }
 
-  async installPackage(
-    manager: RollbackPackageManager,
-    name: string,
-    version: string | null,
-  ): Promise<void> {
+  async installPackage(manager: RollbackPackageManager, name: string, version: string | null): Promise<void> {
     const args =
       manager === "npm"
         ? ["install", "-g", `${name}${version ? `@${version}` : ""}`]
@@ -233,12 +228,7 @@ export class RealEnvironmentAdapter implements EnvironmentAdapter {
     return parseJson<StartupState | null>(output, null);
   }
 
-  async setStartup(
-    scope: StartupScope,
-    name: string,
-    command: string,
-    enabled: boolean,
-  ): Promise<void> {
+  async setStartup(scope: StartupScope, name: string, command: string, enabled: boolean): Promise<void> {
     if (!isWindows) throw new Error("Startup changes are Windows-first in v1.");
     if (scope === "startup-folder") {
       throw new Error("Startup-folder entries are manual in v1.");
@@ -273,10 +263,7 @@ export class RealEnvironmentAdapter implements EnvironmentAdapter {
       const output = await runProcess(command, ["ls", "-g", "--depth=0", "--json"], {
         timeoutMs: 30_000,
       });
-      const parsed = parseJson<{ dependencies?: Record<string, { version?: string }> }>(
-        output.stdout,
-        {},
-      );
+      const parsed = parseJson<{ dependencies?: Record<string, { version?: string }> }>(output.stdout, {});
       for (const [name, info] of Object.entries(parsed.dependencies ?? {})) {
         if (info.version) result.set(name.toLowerCase(), info.version);
       }
@@ -369,18 +356,11 @@ export class FakeEnvironmentAdapter implements EnvironmentAdapter {
     this.calls.push(`setPath:${scope}`);
   }
 
-  async getPackageVersion(
-    manager: RollbackPackageManager,
-    name: string,
-  ): Promise<string | null> {
+  async getPackageVersion(manager: RollbackPackageManager, name: string): Promise<string | null> {
     return this.packages.get(`${manager}:${name}`) ?? null;
   }
 
-  async installPackage(
-    manager: RollbackPackageManager,
-    name: string,
-    version: string | null,
-  ): Promise<void> {
+  async installPackage(manager: RollbackPackageManager, name: string, version: string | null): Promise<void> {
     this.packages.set(`${manager}:${name}`, version ?? "latest");
     this.calls.push(`install:${manager}:${name}@${version ?? "latest"}`);
   }
@@ -431,12 +411,7 @@ export class FakeEnvironmentAdapter implements EnvironmentAdapter {
     return this.startups.get(`${scope}:${name}`) ?? null;
   }
 
-  async setStartup(
-    scope: StartupScope,
-    name: string,
-    command: string,
-    enabled: boolean,
-  ): Promise<void> {
+  async setStartup(scope: StartupScope, name: string, command: string, enabled: boolean): Promise<void> {
     this.startups.set(`${scope}:${name}`, { command, enabled });
     this.calls.push(`setStartup:${scope}:${name}`);
   }

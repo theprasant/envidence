@@ -147,9 +147,10 @@ export function firstLine(input: string): string {
   return input.split(/\r?\n/, 1)[0]?.trim() ?? "";
 }
 
+const ANSI_SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
 export function stripAnsi(input: string): string {
-  // eslint-disable-next-line no-control-regex
-  return input.replace(/\u001b\[[0-9;]*m/g, "");
+  return input.replace(ANSI_SGR, "");
 }
 
 export function parseDuration(input: string): number {
@@ -188,7 +189,9 @@ export function groupBy<T, K extends string>(items: T[], key: (item: T) => K): R
   const out = {} as Record<K, T[]>;
   for (const item of items) {
     const group = key(item);
-    (out[group] ??= []).push(item);
+    const list = out[group] ?? [];
+    list.push(item);
+    out[group] = list;
   }
   return out;
 }

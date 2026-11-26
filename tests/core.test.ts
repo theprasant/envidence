@@ -16,8 +16,9 @@ import {
   redactEnvRecord,
   redactEnvValue,
   redactText,
+  setSecretPatterns,
 } from "../src/core/redact.js";
-import { explainRun, openCaseForRun } from "../src/core/run.js";
+import { explainRun, openCaseForRun, tailText } from "../src/core/run.js";
 import { Store } from "../src/core/store.js";
 import type { RunRecord } from "../src/core/types.js";
 
@@ -135,6 +136,42 @@ describe("core evidence engine", () => {
     expect(redactText(`Authorization: Bearer ${raw}`)).not.toContain(raw);
   });
 
+  it("redacts credentials in any URL scheme and common token shapes", () => {
+    const samples: Array<[string, string]> = [
+      ["postgres://app:hunter2pass@db.internal:5432/app", "hunter2pass"],
+      ["redis://:s3cretpass@cache:6379", "s3cretpass"],
+      ["mongodb+srv://me:pa55word@cluster0.example.net/db", "pa55word"],
+      ["https://example.test/hook?token=abc123def456&x=1", "abc123def456"],
+      [`key ${"sk_live_"}${"a".repeat(24)}`, "a".repeat(24)],
+      [`AIza${"B".repeat(35)}`, "B".repeat(35)],
+      [`sk-ant-api03-${"c".repeat(40)}`, "c".repeat(40)],
+      [`sk-proj-${"d".repeat(40)}`, "d".repeat(40)],
+      [`xoxb-1234567890-${"e".repeat(20)}`, "e".repeat(20)],
+      [`eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.${"f".repeat(30)}`, "f".repeat(30)],
+      ["DefaultEndpointsProtocol=https;AccountName=x;AccountKey=Zm9vYmFyYmF6==;", "Zm9vYmFyYmF6"],
+    ];
+    for (const [input, secret] of samples) {
+      const output = redactText(input);
+      expect(output, input).not.toContain(secret);
+      expect(output, input).toContain("<redacted");
+    }
+    expect(redactText("postgres://db.internal:5432/app")).toBe("postgres://db.internal:5432/app");
+    expect(redactText("npm_config_cache=C:\\npm")).toBe("npm_config_cache=C:\\npm");
+    // Patterns without a capture group used to leak the match offset into the output.
+    expect(redactText(`x npm_${"g".repeat(30)}`)).toBe("x <redacted>");
+  });
+
+  it("hides env values that carry credentials even under a harmless name", () => {
+    const value = redactEnvValue("DATABASE_URL", "postgres://u:topsecret@h/db", "salt");
+    expect(value.secret).toBe(true);
+    expect(JSON.stringify(value)).not.toContain("topsecret");
+    expect(value.preview).toBe("27 characters");
+    expect(redactEnvValue("SENTRY_DSN", "https://abc@o1.ingest.sentry.io/1", "salt").secret).toBe(true);
+    expect(redactEnvValue("STRIPE_KEY", "whatever", "salt").secret).toBe(true);
+    expect(redactEnvValue("KEYBOARD_LAYOUT", "us", "salt").secret).toBeUndefined();
+    expect(redactEnvValue("JAVA_HOME", "C:\\jdk", "salt").value).toBe("C:\\jdk");
+  });
+
   it("does not persist raw secret env values in the database or blobs", () => {
     const seed = seedDemo(tempRoot(), { reset: true });
     const config = ensureConfig(seed.home);
@@ -173,7 +210,7 @@ describe("core evidence engine", () => {
     store.saveSnapshot(post, { pinned: true });
     const run: RunRecord = {
       id: "RUN-NOCHANGE",
-      command: "node -e \"process.exit(1)\"",
+      command: 'node -e "process.exit(1)"',
       commandSignature: "CMD-NOCHANGE",
       cwd: post.project?.root ?? process.cwd(),
       projectId: post.project?.id ?? null,
@@ -195,7 +232,7 @@ describe("core evidence engine", () => {
       expect(explanation.changes).toHaveLength(0);
       expect(explanation.findings).toHaveLength(0);
       const record = openCaseForRun(store, run, explanation);
-      expect(record.summary).toBe("No machine changes were observed during the command window.");
+      expect(record.summary).toBe("Nothing on the machine changed during the run or since the reference.");
       expect(record.findings).toHaveLength(0);
     } finally {
       store.close();
@@ -217,5 +254,30 @@ describe("core evidence engine", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("stored output", () => {
+  it("redacts secrets and keeps only the end", () => {
+    const token = `ghp_${"a".repeat(36)}`;
+    const tail = tailText(`${"x".repeat(100)}\nAuthorization: Bearer abc.def.ghi\nusing ${token}\n`, 80);
+    expect(tail).not.toContain(token);
+    expect(tail).not.toContain("abc.def.ghi");
+    expect(tail?.length).toBeLessThanOrEqual(80);
+    expect(tailText("", 80)).toBeNull();
+  });
+});
+
+describe("secretPatterns", () => {
+  afterEach(() => {
+    setSecretPatterns([]);
+  });
+
+  it("hides matching env names and text, and reports invalid entries", () => {
+    expect(setSecretPatterns(["^ACME_", "corp-[0-9]{6}", "("])).toEqual(["("]);
+    expect(redactEnvValue("ACME_LOGIN", "plain-value", "salt").secret).toBe(true);
+    expect(redactText("id corp-123456 used")).toBe("id <redacted> used");
+    setSecretPatterns([]);
+    expect(redactEnvValue("ACME_LOGIN", "plain-value", "salt").secret).toBeUndefined();
   });
 });

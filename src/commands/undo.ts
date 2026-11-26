@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import {
   confirmWithWord,
   printApplyResult,
@@ -8,11 +8,8 @@ import {
   writeScriptIfRequested,
 } from "../cli/rollback.js";
 import { RealEnvironmentAdapter } from "../core/adapters.js";
-import {
-  applyRollbackPlan,
-  invertRollbackPlan,
-  preflightPlan,
-} from "../core/rollback.js";
+import { isDemoStore } from "../core/demo.js";
+import { applyRollbackPlan, invertRollbackPlan, isUndoPlan, preflightPlan } from "../core/rollback.js";
 import type { RollbackRecord } from "../core/types.js";
 
 type UndoOptions = {
@@ -24,13 +21,18 @@ type UndoOptions = {
 export function registerUndo(program: Command): void {
   program
     .command("undo")
-    .description("Undo a previously applied rollback")
-    .argument("[rollback]", "rollback ID or prefix (default: latest applied)")
+    .description("Reverse a restore you applied earlier")
+    .argument("[restore]", "restore ID or prefix (default: the last one applied)")
     .option("--yes", "skip the interactive confirmation")
-    .option("--script <file>", "write a PowerShell/POSIX script for the inverse plan")
-    .option("--fail-fast", "stop applying after the first failed action")
+    .option("--script <file>", "write the reverse steps to a script instead (.ps1 or .sh)")
+    .option("--fail-fast", "stop at the first step that fails")
     .action(async (rollbackRef: string | undefined, options: UndoOptions, command: Command) => {
       await withContext(command, async (context) => {
+        if (isDemoStore(context.home)) {
+          throw new Error(
+            "This is the demo store. Nothing from it was applied, so there is nothing to undo.",
+          );
+        }
         const original = resolveRollback(context.store, rollbackRef);
         const plan = invertRollbackPlan(original.plan);
         const scriptPath = writeScriptIfRequested(context, plan, options.script, "Undo script");
@@ -44,7 +46,7 @@ export function registerUndo(program: Command): void {
         if (context.json && !options.yes) {
           throw new Error("--json with undo requires --yes so the prompt cannot corrupt JSON output.");
         }
-        await confirmWithWord("undo", options.yes, "undo this rollback");
+        await confirmWithWord("undo", options.yes, "reverse this restore");
         const safety = await takeSafetySnapshot(context, `Before undo ${original.id}`);
 
         const record: RollbackRecord = {
@@ -108,9 +110,7 @@ export function registerUndo(program: Command): void {
           status: record.status,
           safetySnapshot: safety.id,
         });
-        applySpinner.succeed(
-          record.status === "applied" ? "Undo applied" : "Undo completed with failures",
-        );
+        applySpinner.succeed(record.status === "applied" ? "Undo applied" : "Undo completed with failures");
 
         if (context.json) {
           printJson({
@@ -128,27 +128,20 @@ export function registerUndo(program: Command): void {
     });
 }
 
-function resolveRollback(
-  store: import("../core/store.js").Store,
-  ref: string | undefined,
-): RollbackRecord {
+function resolveRollback(store: import("../core/store.js").Store, ref: string | undefined): RollbackRecord {
   const record = ref
     ? store.getRollback(ref)
-    : store.listRollbacks(100).find((candidate) => candidate.status === "applied") ?? null;
+    : (store
+        .listRollbacks(100)
+        .find((candidate) => candidate.status === "applied" && !isUndoPlan(candidate.plan)) ?? null);
   if (!record) {
-    throw new Error(
-      ref
-        ? `Rollback not found: ${ref}`
-        : "No applied rollback to undo. Use `evd rollback --case ... --apply --yes` first.",
-    );
+    throw new Error(ref ? `Restore not found: ${ref}` : "There is no applied restore to undo.");
   }
   if (record.status === "undone") {
-    throw new Error(`Rollback ${record.id} was already undone.`);
+    throw new Error(`Restore ${record.id} was already undone.`);
   }
   if (record.status !== "applied") {
-    throw new Error(
-      `Rollback ${record.id} has status ${record.status}; only an applied rollback can be undone.`,
-    );
+    throw new Error(`Restore ${record.id} is ${record.status}. Only an applied restore can be undone.`);
   }
   return record;
 }

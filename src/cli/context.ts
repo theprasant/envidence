@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { ensureConfig, resolveHome } from "../core/config.js";
 import { Logger } from "../core/logger.js";
+import { refreshOldCases } from "../core/run.js";
 import { Store } from "../core/store.js";
 import type { Config } from "../core/types.js";
 
@@ -24,6 +25,7 @@ export function createContext(command: Command): CliContext {
   const home = resolveHome(globals.store);
   const config = ensureConfig(home);
   const store = new Store(home);
+  refreshOldCases(store, config);
   const logger = new Logger({
     json: globals.json === true,
     quiet: globals.quiet === true,

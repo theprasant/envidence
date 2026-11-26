@@ -1,3 +1,4 @@
+import type { NotCompared } from "../core/diff.js";
 import type {
   BaselineRecord,
   CaseRecord,
@@ -21,6 +22,7 @@ export type {
   Finding,
   HostInfo,
   JsonValue,
+  NotCompared,
   ProjectContext,
   RollbackPlan,
   RollbackRecord,
@@ -107,7 +109,6 @@ export type Bootstrap = {
   product: {
     name: string;
     version: string;
-    tagline: string;
     schemaVersion: number;
   };
   store: {
@@ -135,6 +136,10 @@ export type CaseDetail = {
   post: SnapshotBrief;
   changes: Change[];
   nonVolatileChanges: Change[];
+  during: Change[];
+  since: Change[];
+  notCompared: NotCompared[];
+  terminal: { reference: string | null; run: string | null };
   findings: Finding[];
   project: ProjectContext | null;
   host: HostInfo;
@@ -147,6 +152,8 @@ export type SnapshotDetail = {
   meta: SnapshotMeta;
   previous: SnapshotMeta | null;
   changes: Change[];
+  notCompared: NotCompared[];
+  shell: string | null;
   fingerprint: string;
   project: ProjectContext | null;
   host: HostInfo;
@@ -160,6 +167,20 @@ export type SnapshotDetail = {
     tools: number;
     configs: number;
   };
+};
+
+export type StatusResult = {
+  reference: SnapshotBrief | null;
+  checkedAt: number;
+  durationMs?: number;
+  terminal?: { reference: string | null; now: string | null };
+  changes: Change[];
+  notCompared: NotCompared[];
+};
+
+export type PlanResult = {
+  plan: RollbackPlan;
+  automatic: string[];
 };
 
 export type Json = JsonValue;

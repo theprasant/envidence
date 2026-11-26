@@ -1,11 +1,11 @@
 import { existsSync } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import fg from "fast-glob";
 import { parse as parseYaml } from "yaml";
-import type { Config, GitInfo, ProjectContext, SnapshotWarning } from "../core/types.js";
 import { runGit } from "../core/exec.js";
 import { redactText, redactUrlCredentials } from "../core/redact.js";
+import type { Config, GitInfo, ProjectContext, SnapshotWarning } from "../core/types.js";
 import { hashFile, projectId, safeJsonParse } from "../core/util.js";
 
 const MANIFEST_FILES = [
@@ -112,13 +112,12 @@ export async function collectProject(
   const dependencies = Object.keys(packageData.dependencies).sort();
   const devDependencies = Object.keys(packageData.devDependencies).sort();
   const env = await collectEnv(root);
-  const scan =
-    config.project.scan
-      ? await scanProjectSource(root, {
-          maxFiles: config.project.maxFiles,
-          maxBytes: config.project.maxBytes,
-        })
-      : { envReferences: [], ports: [] };
+  const scan = config.project.scan
+    ? await scanProjectSource(root, {
+        maxFiles: config.project.maxFiles,
+        maxBytes: config.project.maxBytes,
+      })
+    : { envReferences: [], ports: [] };
   const compose = await collectCompose(root);
   const configFiles = await hashCandidates(root, CONFIG_CANDIDATES);
   const ports = new Set<number>([
@@ -144,7 +143,10 @@ export async function collectProject(
     toolNames: [...toolNames].filter(Boolean).sort(),
     envKeys: env.keys,
     envReferences: scan.envReferences,
-    ports: [...ports].filter((port) => port > 0 && port < 65536).sort((a, b) => a - b).slice(0, 30),
+    ports: [...ports]
+      .filter((port) => port > 0 && port < 65536)
+      .sort((a, b) => a - b)
+      .slice(0, 30),
     services: compose.services,
     dockerServices: compose.dockerServices,
     configFiles,
@@ -260,9 +262,7 @@ async function collectGit(root: string): Promise<GitInfo | null> {
   };
 }
 
-async function collectEnv(
-  root: string,
-): Promise<{ keys: string[]; ports: number[] }> {
+async function collectEnv(root: string): Promise<{ keys: string[]; ports: number[] }> {
   const files = await fg([".env*"], {
     cwd: root,
     onlyFiles: true,
@@ -453,7 +453,8 @@ function extractScriptTools(scripts: Record<string, string>): string[] {
       }
       const first = stripQuotes(command.split(/\s+/, 1)[0] ?? "");
       if (!first || first.startsWith("-")) continue;
-      if (/^[A-Za-z0-9_.:/\\-]+$/.test(first)) tools.add(path.basename(first).replace(/\.(exe|cmd|bat)$/i, ""));
+      if (/^[A-Za-z0-9_.:/\\-]+$/.test(first))
+        tools.add(path.basename(first).replace(/\.(exe|cmd|bat)$/i, ""));
     }
   }
   return [...tools].sort();

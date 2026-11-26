@@ -1,15 +1,16 @@
+import { coverageOf, factsFromSnapshot, sourceLabel } from "./facts.js";
 import type {
   Category,
   Change,
   ChangeKind,
   ChangeOrigin,
+  ChangeScope,
   Config,
-  Fact,
+  Coverage,
   JsonValue,
   ProjectContext,
   Snapshot,
 } from "./types.js";
-import { factsFromSnapshot, unstableCategoryForProfile } from "./facts.js";
 import { sha256, stableStringify, truncate } from "./util.js";
 
 export type DiffOptions = {
@@ -28,12 +29,39 @@ const PATH_LABELS: Record<string, string> = {
 
 const SET_ARRAY_PATHS = new Set(["duplicates", "missing"]);
 
+export type NotCompared = {
+  source: string;
+  label: string;
+  reason: string;
+};
+
+export type Comparison = {
+  changes: Change[];
+  /** Sources left out because one side did not collect them. */
+  notCompared: NotCompared[];
+};
+
 export function diffSnapshots(before: Snapshot, after: Snapshot, options: DiffOptions = {}): Change[] {
+  return compareSnapshots(before, after, options).changes;
+}
+
+/**
+ * Compares two snapshots fact by fact. A fact is only compared when its collector ran
+ * successfully in both snapshots. Otherwise a fast snapshot taken after a full one would
+ * report every VS Code extension, service and scheduled task as removed.
+ */
+export function compareSnapshots(before: Snapshot, after: Snapshot, options: DiffOptions = {}): Comparison {
   const beforeFacts = factsFromSnapshot(before);
   const afterFacts = factsFromSnapshot(after);
+  const beforeCoverage = coverageOf(before);
+  const afterCoverage = coverageOf(after);
+  const comparable = (source: string) =>
+    (beforeCoverage[source] ?? "ok") === "ok" && (afterCoverage[source] ?? "ok") === "ok";
+  const sameProject = Boolean(before.project && after.project && before.project.id === after.project.id);
   const keys = new Set([...beforeFacts.keys(), ...afterFacts.keys()]);
   const project = options.project ?? after.project ?? before.project;
   const origin = options.origin ?? "observed-during";
+  const ownPort = options.config?.ui.port;
   const changes: Change[] = [];
 
   for (const key of keys) {
@@ -41,15 +69,8 @@ export function diffSnapshots(before: Snapshot, after: Snapshot, options: DiffOp
     const afterFact = afterFacts.get(key);
     const fact = afterFact ?? beforeFact;
     if (!fact) continue;
-    if (unstableCategoryForProfile(before.profile, fact.category)) continue;
-    if (unstableCategoryForProfile(after.profile, fact.category)) continue;
-    if (
-      fact.category === "time" &&
-      (fact.path === "ntpStatus" || fact.path === "lastSync") &&
-      before.profile !== after.profile
-    ) {
-      continue;
-    }
+    if (!comparable(fact.source)) continue;
+    if (fact.category === "project" && !sameProject) continue;
 
     if (fact.category === "path" && Array.isArray(fact.value)) {
       const beforeArray = Array.isArray(beforeFact?.value) ? beforeFact.value.map(String) : [];
@@ -63,6 +84,7 @@ export function diffSnapshots(before: Snapshot, after: Snapshot, options: DiffOp
           origin,
           allowReorder: !SET_ARRAY_PATHS.has(fact.path),
           volatile: fact.volatile,
+          scope: fact.scope,
         }),
       );
       continue;
@@ -77,6 +99,12 @@ export function diffSnapshots(before: Snapshot, after: Snapshot, options: DiffOp
       continue;
     }
     if (noiseDrop(fact.category, fact.path, beforeValue, afterValue, project, options.config)) continue;
+    if (fact.category === "listeners" && isOwnListener(fact.path, afterValue ?? beforeValue, ownPort))
+      continue;
+    const udpNoise =
+      fact.category === "listeners" &&
+      fact.path.startsWith("udp.") &&
+      !(project?.ports ?? []).includes(Number(fact.path.split(".")[1]));
     changes.push(
       makeChange({
         category: fact.category,
@@ -87,36 +115,161 @@ export function diffSnapshots(before: Snapshot, after: Snapshot, options: DiffOp
         origin,
         label: describeChange(fact.category, fact.path, "label"),
         summary: describeChange(fact.category, fact.path, "summary", beforeValue, afterValue, kind),
-        volatile: fact.volatile || fact.category === "time" || fact.category === "disks",
+        volatile: fact.volatile || fact.category === "time" || fact.category === "disks" || udpNoise,
+        scope: fact.scope,
       }),
     );
   }
 
-  return changes.sort((a, b) => {
-    const category = a.category.localeCompare(b.category);
-    return category !== 0 ? category : a.path.localeCompare(b.path);
-  });
+  const settled = settleScopes(changes, beforeFacts, afterFacts);
+  return {
+    changes: settled.sort((a, b) => {
+      const category = a.category.localeCompare(b.category);
+      return category !== 0 ? category : a.path.localeCompare(b.path);
+    }),
+    notCompared: listNotCompared(before, after, beforeCoverage, afterCoverage, sameProject),
+  };
 }
 
+/**
+ * Decides which changes come from the terminal session and which from the machine, and
+ * drops session copies of a persistent change (a user env var that changed shows up in
+ * both the user registry and the current environment).
+ */
+function settleScopes(
+  changes: Change[],
+  beforeFacts: ReturnType<typeof factsFromSnapshot>,
+  afterFacts: ReturnType<typeof factsFromSnapshot>,
+): Change[] {
+  const isPersistentPath = (change: Change) =>
+    change.category === "path" && (change.path.startsWith("user.") || change.path.startsWith("machine."));
+  const persistentPathChanged = changes.some(isPersistentPath);
+  const persistentEnv = new Set(
+    changes
+      .filter((change) => change.category === "env" && !change.path.startsWith("effective."))
+      .map((change) => change.path.split(".").slice(1).join(".").toLowerCase()),
+  );
+  const persistentPathEntries = new Set(
+    changes
+      .filter((change) => isPersistentPath(change) && change.kind !== "reordered")
+      .map((change) => `${change.kind}:${String(change.after ?? change.before).toLowerCase()}`),
+  );
+
+  const out: Change[] = [];
+  for (const change of changes) {
+    if (change.category === "env" && change.path.startsWith("effective.")) {
+      const name = change.path.slice("effective.".length).toLowerCase();
+      if (persistentEnv.has(name)) continue;
+    }
+    if (change.category === "path" && change.path.startsWith("effective.") && change.kind !== "reordered") {
+      const entry = `${change.kind}:${String(change.after ?? change.before).toLowerCase()}`;
+      if (persistentPathEntries.has(entry)) continue;
+    }
+    if (change.category === "tools" || change.category === "runtimes") {
+      const [tool = "", field = ""] = change.path.split(".");
+      const resolvedKey = `${change.category}:${tool}.resolved`;
+      const beforeResolved = beforeFacts.get(resolvedKey)?.value ?? null;
+      const afterResolved = afterFacts.get(resolvedKey)?.value ?? null;
+      const sameBinary =
+        beforeResolved !== null && stableStringify(beforeResolved) === stableStringify(afterResolved);
+      // Same executable with a new version means the tool was upgraded on disk. A change
+      // to the persistent PATH also makes a new resolution a real machine change.
+      const machine = (field === "version" && sameBinary) || persistentPathChanged;
+      out.push({ ...change, scope: machine ? "machine" : "session" });
+      continue;
+    }
+    out.push(change);
+  }
+  return out;
+}
+
+function listNotCompared(
+  before: Snapshot,
+  after: Snapshot,
+  beforeCoverage: Coverage,
+  afterCoverage: Coverage,
+  sameProject: boolean,
+): NotCompared[] {
+  const out: NotCompared[] = [];
+  const sources = new Set([...Object.keys(beforeCoverage), ...Object.keys(afterCoverage)]);
+  for (const source of sources) {
+    const a = beforeCoverage[source] ?? "ok";
+    const b = afterCoverage[source] ?? "ok";
+    if (a === "ok" && b === "ok") continue;
+    // Both snapshots skipped it on purpose, for example two fast snapshots.
+    if (a === "skipped" && b === "skipped") continue;
+    const reason =
+      a === "failed" || b === "failed"
+        ? "the collector failed in one snapshot"
+        : before.profile !== after.profile
+          ? `only the ${a === "ok" ? before.profile : after.profile} snapshot collects it`
+          : "one snapshot did not collect it";
+    out.push({ source, label: sourceLabel(source), reason });
+  }
+  if (!sameProject && (before.project || after.project)) {
+    out.push({
+      source: "project",
+      label: "project files",
+      reason:
+        before.project && after.project
+          ? "the snapshots were taken in different projects"
+          : "only one snapshot was taken inside a project",
+    });
+  }
+  return out.sort((x, y) => x.label.localeCompare(y.label));
+}
+
+function isOwnListener(factPath: string, value: JsonValue, ownPort: number | undefined): boolean {
+  if (!ownPort) return false;
+  const [protocol, port] = factPath.split(".");
+  if (protocol !== "tcp" || Number(port) !== ownPort) return false;
+  const processName =
+    value && typeof value === "object" && !Array.isArray(value) ? String(value.processName ?? "") : "";
+  return /^node(\.exe)?$/i.test(processName);
+}
+
+export type WindowChanges = {
+  /** Changed while the command ran: pre to post. */
+  during: Change[];
+  /** Already different before the command started: reference to pre. */
+  since: Change[];
+  notCompared: NotCompared[];
+};
+
+/**
+ * The two questions a failed run needs answered, kept apart: what the command changed
+ * while it ran, and what was already different from the reference before it started.
+ */
+export function explainWindow(
+  reference: Snapshot,
+  pre: Snapshot,
+  post: Snapshot,
+  options: DiffOptions = {},
+): WindowChanges {
+  const during = compareSnapshots(pre, post, { ...options, origin: "observed-during" });
+  const since =
+    reference.id === pre.id
+      ? { changes: [], notCompared: [] }
+      : compareSnapshots(reference, pre, { ...options, origin: "pre-existing" });
+  const seen = new Set<string>();
+  const merged: NotCompared[] = [];
+  for (const item of [...since.notCompared, ...during.notCompared]) {
+    if (seen.has(item.source)) continue;
+    seen.add(item.source);
+    merged.push(item);
+  }
+  return { during: during.changes, since: since.changes, notCompared: merged };
+}
+
+/** Kept for 1.0 callers. Prefer explainWindow, which keeps the two lists apart. */
 export function buildCaseChanges(
   reference: Snapshot,
   pre: Snapshot,
   post: Snapshot,
   options: DiffOptions = {},
 ): Change[] {
-  const referenceToPre = diffSnapshots(reference, pre, { ...options, origin: "pre-existing" });
-  const preExistingPaths = new Set(referenceToPre.map((change) => changeKey(change)));
-  const referenceToPost = diffSnapshots(reference, post, { ...options, origin: "observed-during" });
-  const preToPost = diffSnapshots(pre, post, { ...options, origin: "observed-during" });
-  const merged = new Map<string, Change>();
-  for (const change of referenceToPost) {
-    if (preExistingPaths.has(changeKey(change))) change.origin = "pre-existing";
-    merged.set(change.signature, change);
-  }
-  for (const change of preToPost) {
-    if (!merged.has(change.signature)) merged.set(change.signature, change);
-  }
-  return [...merged.values()];
+  const window = explainWindow(reference, pre, post, options);
+  return [...window.during, ...window.since];
 }
 
 export function changeKey(change: Pick<Change, "category" | "path">): string {
@@ -131,6 +284,7 @@ type SequenceInput = {
   origin: ChangeOrigin;
   allowReorder: boolean;
   volatile?: boolean;
+  scope?: ChangeScope;
 };
 
 function sequenceChanges(input: SequenceInput): Change[] {
@@ -155,6 +309,7 @@ function sequenceChanges(input: SequenceInput): Change[] {
             label: `${label} entry added`,
             summary: `+ ${entry}`,
             volatile: input.volatile,
+            scope: input.scope,
           }),
         );
       }
@@ -171,6 +326,7 @@ function sequenceChanges(input: SequenceInput): Change[] {
             label: `${label} entry removed`,
             summary: `- ${entry}`,
             volatile: input.volatile,
+            scope: input.scope,
           }),
         );
       }
@@ -194,12 +350,13 @@ function sequenceChanges(input: SequenceInput): Change[] {
           category: input.category,
           path: `${input.path}.moved.${entry}`,
           kind: "reordered",
-          before: beforeIndex.get(entry) ?? null,
-          after: afterIndex.get(entry) ?? null,
+          before: beforeIndex.has(entry) ? `position ${(beforeIndex.get(entry) ?? 0) + 1}` : null,
+          after: afterIndex.has(entry) ? `position ${(afterIndex.get(entry) ?? 0) + 1}` : null,
           origin: input.origin,
           label: `${label} order changed`,
           summary: `moved ${entry} from position ${(beforeIndex.get(entry) ?? 0) + 1} to ${(afterIndex.get(entry) ?? 0) + 1}`,
           volatile: input.volatile,
+          scope: input.scope,
         }),
       );
     }
@@ -217,6 +374,7 @@ function makeChange(input: {
   label: string;
   summary: string;
   volatile?: boolean;
+  scope?: ChangeScope;
 }): Change {
   const signature = `CHG-${sha256(
     stableStringify({
@@ -240,6 +398,7 @@ function makeChange(input: {
     label: input.label,
     summary: input.summary,
     volatile: input.volatile,
+    scope: input.scope ?? "machine",
   };
 }
 
@@ -257,7 +416,8 @@ function noiseDrop(
   }
   if (category === "listeners") {
     const port = Number(factPath.split(".")[1] ?? 0);
-    if (port >= 49152 && !(project?.ports ?? []).includes(port)) return true;
+    const ephemeral = config?.noise.ephemeralPorts !== false && port >= 49152;
+    if (ephemeral && !(project?.ports ?? []).includes(port)) return true;
   }
   if (category === "services") {
     if ((config?.noise.ignoreServices ?? []).includes(factPath)) return true;
@@ -308,7 +468,7 @@ function describeChange(
   if (mode === "summary") {
     if (kind === "added") return `added ${formatValue(after)}`;
     if (kind === "removed") return `removed ${formatValue(before)}`;
-    return `${formatValue(before)} → ${formatValue(after)}`;
+    return `${formatValue(before)} -> ${formatValue(after)}`;
   }
   switch (category) {
     case "env": {
@@ -377,15 +537,18 @@ function describeChange(
 }
 
 function formatValue(value: JsonValue | undefined): string {
-  if (value === null || value === undefined) return "—";
+  if (value === null || value === undefined) return "none";
   if (Array.isArray(value)) {
     if (value.length === 0) return "[]";
-    const shown = value.slice(0, 5).map((item) => formatValue(item)).join(", ");
+    const shown = value
+      .slice(0, 5)
+      .map((item) => formatValue(item))
+      .join(", ");
     return `[${shown}${value.length > 5 ? `, +${value.length - 5} more` : ""}]`;
   }
   if (typeof value === "object") {
     if ("secret" in value && value.secret) {
-      return `secret ${String(value.preview ?? "••••")}`;
+      return "hidden value";
     }
     return truncate(JSON.stringify(value), 180);
   }
@@ -422,13 +585,12 @@ function lcs(left: string[], right: string[]): string[] {
   const rows = left.length + 1;
   const cols = right.length + 1;
   const table: number[][] = Array.from({ length: rows }, () => new Array<number>(cols).fill(0));
+  const cell = (i: number, j: number): number => table[i]?.[j] ?? 0;
   for (let i = 1; i < rows; i += 1) {
+    const row = table[i] as number[];
     for (let j = 1; j < cols; j += 1) {
-      if (left[i - 1] === right[j - 1]) {
-        table[i]![j] = (table[i - 1]![j - 1] ?? 0) + 1;
-      } else {
-        table[i]![j] = Math.max(table[i - 1]![j] ?? 0, table[i]![j - 1] ?? 0);
-      }
+      row[j] =
+        left[i - 1] === right[j - 1] ? cell(i - 1, j - 1) + 1 : Math.max(cell(i - 1, j), cell(i, j - 1));
     }
   }
   const out: string[] = [];
@@ -439,7 +601,7 @@ function lcs(left: string[], right: string[]): string[] {
       out.push(left[i - 1] as string);
       i -= 1;
       j -= 1;
-    } else if ((table[i - 1]![j] ?? 0) >= (table[i]![j - 1] ?? 0)) {
+    } else if (cell(i - 1, j) >= cell(i, j - 1)) {
       i -= 1;
     } else {
       j -= 1;

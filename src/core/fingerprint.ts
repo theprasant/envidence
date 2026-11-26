@@ -1,5 +1,5 @@
-import type { Category, Snapshot } from "./types.js";
 import { factsFromSnapshot } from "./facts.js";
+import type { Category, Snapshot } from "./types.js";
 import { sha256, stableStringify } from "./util.js";
 
 const IGNORED_FINGERPRINT_PATHS = new Set([

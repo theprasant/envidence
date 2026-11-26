@@ -1,10 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { BRAND_CSS, LOGO_SVG } from "./brand.js";
+import type { NotCompared } from "./diff.js";
 import { fingerprintSnapshot } from "./fingerprint.js";
 import { redactText } from "./redact.js";
-import { buildRollbackPlan } from "./rollback.js";
-import { explainRun } from "./run.js";
+import { buildRollbackPlan, canApplyAutomatically } from "./rollback.js";
+import { explainRun, machineChanges, sessionChanges } from "./run.js";
 import type { Store } from "./store.js";
 import type {
   CaseRecord,
@@ -16,13 +18,7 @@ import type {
   RunRecord,
   SnapshotMeta,
 } from "./types.js";
-import {
-  formatDuration,
-  formatRelativeTime,
-  formatTimestamp,
-  stripAnsi,
-  truncate,
-} from "./util.js";
+import { formatDuration, formatTimestamp, stripAnsi, truncate } from "./util.js";
 
 export type ReportRedaction = "none" | "standard" | "strict";
 
@@ -48,9 +44,17 @@ export type ReportData = {
     id: string;
     source: string;
     label: string | null;
+    createdAt: number | null;
   };
   findings: Finding[];
+  /** Everything recorded, background noise included. */
   changes: Change[];
+  /** Changed while the command ran. */
+  during: Change[];
+  /** Already different from the reference when the command started. */
+  since: Change[];
+  notCompared: NotCompared[];
+  terminal: { reference: string | null; run: string | null };
   snapshots: Array<{
     id: string;
     label: string | null;
@@ -68,11 +72,7 @@ export type ReportOptions = {
   home: string;
 };
 
-export function buildReportData(
-  store: Store,
-  config: Config,
-  options: ReportOptions,
-): ReportData {
+export function buildReportData(store: Store, config: Config, options: ReportOptions): ReportData {
   const caseRecord = options.caseRef ? store.getCase(options.caseRef) : null;
   if (options.caseRef && !caseRecord) throw new Error(`Case not found: ${options.caseRef}`);
   let run: RunRecord | null = null;
@@ -90,16 +90,14 @@ export function buildReportData(
     }
     run = store.listRuns(1)[0] ?? null;
   }
-  if (!run) throw new Error("No cases or runs to report. Use `evd watch -- <command>` first.");
+  if (!run) throw new Error("Nothing to report yet. Run a command with `evd run -- <command>` first.");
 
   const explanation = explainRun(store, config, run, {
     includeVolatile: true,
   });
   const effectiveCase = caseRecord ?? store.caseForRun(run.id);
   const findings =
-    effectiveCase && effectiveCase.findings.length > 0
-      ? effectiveCase.findings
-      : explanation.findings;
+    effectiveCase && effectiveCase.findings.length > 0 ? effectiveCase.findings : explanation.findings;
   const post = explanation.post;
   const snapshotIds = [explanation.reference.id, explanation.pre.id, explanation.post.id];
   const snapshots = [...new Set(snapshotIds)]
@@ -143,177 +141,407 @@ export function buildReportData(
       id: explanation.reference.id,
       source: explanation.referenceSource,
       label: explanation.reference.label ?? null,
+      createdAt: Date.parse(explanation.reference.createdAt) || null,
     },
     findings,
     changes: explanation.changes,
+    during: explanation.during,
+    since: explanation.since,
+    notCompared: explanation.notCompared,
+    terminal: {
+      reference: explanation.reference.shell?.host ?? null,
+      run: explanation.pre.shell?.host ?? null,
+    },
     snapshots,
     rollbackPlan,
   };
   return redactReportData(data, options.redaction ?? "standard", post);
 }
 
+const REFERENCE_NAMES: Record<string, string> = {
+  "last-success": "the last passing run of this command",
+  saved: "your last save",
+  baseline: "the snapshot you tagged good",
+  latest: "the snapshot before this run",
+  pre: "the start of the run",
+};
+
+function referenceName(data: ReportData): string {
+  return REFERENCE_NAMES[data.reference.source] ?? "the snapshot before this run";
+}
+
+function plural(count: number, one: string, many = `${one}s`): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+/** One plain sentence or two that say what the report found. */
+export function reportSummary(data: ReportData): string {
+  const during = machineChanges(data.during).length;
+  const since = machineChanges(data.since).length;
+  const exit = data.run.exitCode === null ? "stopped" : `exited with ${data.run.exitCode}`;
+  const first = `\`${truncate(data.run.command, 60)}\` ${exit} after ${formatDuration(data.run.durationMs)}.`;
+  if (during === 0 && since === 0) {
+    return `${first} Nothing on the machine changed while it ran or since ${referenceName(data)}, so the cause is more likely in the project: the code, the lockfile, or a service it talks to.`;
+  }
+  const parts: string[] = [];
+  if (during > 0) parts.push(`${plural(during, "thing")} changed on the machine while it ran`);
+  if (since > 0)
+    parts.push(
+      `${plural(since, "thing")} ${since === 1 ? "was" : "were"} already different from ${referenceName(data)}`,
+    );
+  const lead = data.findings[0];
+  const tail = lead ? ` Strongest lead: ${lead.title}.` : "";
+  return `${first} ${capitalize(parts.join(", and "))}.${tail}`;
+}
+
 export function renderReportHtml(data: ReportData): string {
-  const top = data.findings[0];
-  const findingsHtml =
-    data.findings.length > 0
-      ? data.findings.map((finding) => renderFinding(finding)).join("\n")
-      : `<div class="empty"><strong>No machine changes were observed.</strong><p>That is still useful evidence. Check Git, the lockfile, network services, and credentials next.</p></div>`;
-  const changesHtml =
-    data.changes.length > 0
-      ? data.changes
-          .map(
-            (change) => `<tr>
-              <td><span class="tag">${esc(change.category)}</span></td>
-              <td>${esc(change.label)}<div class="muted">${esc(change.path)}</div></td>
-              <td>${esc(change.origin)}</td>
-              <td class="value">${renderValue(change.before)}</td>
-              <td class="value">${renderValue(change.after)}</td>
-            </tr>`,
-          )
-          .join("\n")
-      : `<tr><td colspan="5" class="muted">No changes recorded.</td></tr>`;
-  const rollbackHtml = data.rollbackPlan
-    ? `<section class="card"><h2>Reversible remediation</h2>
-        <p class="muted">Dry-run plan only. Apply with the CLI after review.</p>
-        ${
-          data.rollbackPlan.actions.length > 0
-            ? `<ol class="actions">${data.rollbackPlan.actions
-                .map(
-                  (action) =>
-                    `<li><strong>${esc(action.title)}</strong><div class="muted">${esc(action.description)}</div>${action.requiresAdmin ? `<span class="warn">requires admin</span>` : ""}</li>`,
-                )
-                .join("")}</ol>`
-            : `<p class="muted">No automatic actions.</p>`
-        }
-        ${
-          data.rollbackPlan.manual.length > 0
-            ? `<h3>Manual steps</h3><ul class="manual">${data.rollbackPlan.manual.map((step) => `<li>${esc(step)}</li>`).join("")}</ul>`
-            : ""
-        }
-        <pre class="command">evd rollback --case ${esc(data.case?.id ?? "")} --dry-run --script rollback.ps1</pre>
-      </section>`
-    : "";
-  const timelineHtml = `<ol class="timeline">${data.snapshots
-    .map(
-      (snapshot) =>
-        `<li><span class="mono">${esc(snapshot.id)}</span><span>${esc(snapshot.label ?? snapshot.trigger)}</span><span class="muted">${esc(formatRelativeTime(snapshot.createdAt))}</span></li>`,
-    )
-    .join("")}</ol>`;
-  const repro = data.case
-    ? `evd why --case ${data.case.id}`
-    : `evd why --run ${data.run.id}`;
-  const redactionWarning =
+  const id = data.case?.id ?? data.run.id;
+  const title = data.case?.title ?? `Run ${data.run.id}`;
+  const during = machineChanges(data.during);
+  const since = machineChanges(data.since);
+  const terminal = sessionChanges(data.changes);
+  const background = data.changes.filter((change) => change.volatile);
+  const favicon = `data:image/svg+xml,${encodeURIComponent(LOGO_SVG)}`;
+  const logo = LOGO_SVG.replace(/\s*xmlns="[^"]*"/, "").replace(
+    "<svg",
+    '<svg aria-hidden="true" class="logo"',
+  );
+
+  const warning =
     data.redaction === "none"
-      ? `<div class="warning"><strong>Unredacted local report.</strong> Review before sharing. Machine values may identify this device.</div>`
+      ? `<p class="warning"><strong>Unredacted local report.</strong> It has real paths, your user name and this computer's name. Read it through before you share it.</p>`
       : "";
+
+  const terminalNote =
+    data.terminal.reference && data.terminal.run && data.terminal.reference !== data.terminal.run
+      ? ` The reference was saved in ${esc(data.terminal.reference)} and this run happened in ${esc(data.terminal.run)}.`
+      : "";
+
+  const sections: string[] = [];
+
+  sections.push(`<section id="during">
+  <h2>While it ran</h2>
+  ${during.length > 0 ? changeList(during) : `<p class="quiet">Nothing on the machine changed between the start and the end of the command.</p>`}
+</section>`);
+
+  if (data.reference.source !== "pre") {
+    const when = data.reference.createdAt ? `, ${esc(formatTimestamp(data.reference.createdAt))}` : "";
+    sections.push(`<section id="since">
+  <h2>Before it ran</h2>
+  <p class="quiet">Compared with ${esc(referenceName(data))} (<code>${esc(data.reference.id)}</code>${when}).</p>
+  ${since.length > 0 ? changeList(since) : `<p class="quiet">No machine differences.</p>`}
+</section>`);
+  }
+
+  if (terminal.length > 0) {
+    sections.push(`<section id="terminal">
+  <h2>Only in this terminal</h2>
+  <p class="quiet">These come from the shell the command ran in, not from your saved settings. A new terminal may not have them.${terminalNote}</p>
+  ${changeList(terminal)}
+</section>`);
+  }
+
+  if (data.notCompared.length > 0) {
+    const reasons = [...new Set(data.notCompared.map((item) => item.reason))];
+    sections.push(
+      `<p class="note"><strong>Not compared:</strong> ${esc(
+        data.notCompared.map((item) => item.label).join(", "),
+      )}. ${esc(capitalize(reasons.join("; ")))}.</p>`,
+    );
+  }
+
+  sections.push(`<section id="leads">
+  <h2>Leads</h2>
+  ${
+    data.findings.length > 0
+      ? `<p class="quiet">Ranked by how likely each change is to explain the failure. They are correlations, so check the evidence before acting on one.</p>
+  <ol class="leads">${data.findings.map(renderLead).join("\n")}</ol>`
+      : `<p class="quiet">No leads. When the machine did not change, look at the project: recent commits, the lockfile, and any service the command depends on.</p>`
+  }
+</section>`);
+
+  sections.push(renderPlan(data));
+  sections.push(renderAllChanges(data, background.length));
+
+  sections.push(`<section id="details">
+  <h2>Run details</h2>
+  <dl class="facts">
+    <dt>Command</dt><dd><code>${esc(data.run.command)}</code></dd>
+    <dt>Folder</dt><dd><code>${esc(data.run.cwd)}</code></dd>
+    <dt>Exit</dt><dd>${esc(String(data.run.exitCode ?? "none"))}${data.run.signal ? ` (${esc(data.run.signal)})` : ""}</dd>
+    <dt>Started</dt><dd>${esc(formatTimestamp(data.run.startedAt))}</dd>
+    <dt>Took</dt><dd>${esc(formatDuration(data.run.durationMs))}</dd>
+    ${data.run.errorLine ? `<dt>Error line</dt><dd><code>${esc(data.run.errorLine)}</code></dd>` : ""}
+    <dt>Snapshots</dt><dd>${data.snapshots
+      .map(
+        (snapshot) =>
+          `<code>${esc(snapshot.id)}</code> ${esc(snapshot.label ?? snapshot.trigger)}, ${esc(snapshot.profile)}`,
+      )
+      .join("<br>")}</dd>
+    <dt>Fingerprint</dt><dd><code>${esc(data.fingerprint ?? "none")}</code></dd>
+  </dl>
+  <details class="raw"><summary>Raw data (JSON)</summary><pre id="raw"></pre></details>
+</section>`);
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Envidence ${esc(data.case?.id ?? data.run.id)}</title>
+<meta name="color-scheme" content="light dark">
+<title>${esc(title)} · Envidence ${esc(id)}</title>
+<link rel="icon" href="${esc(favicon)}">
 <style>
-:root{--bg:#f5f3ee;--paper:#fff;--ink:#17201d;--muted:#68716d;--line:#ddd8ce;--green:#0b6b4f;--amber:#9a6500;--red:#9d2f2f;--navy:#102d30}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif}
-header{background:var(--navy);color:#fff;padding:34px clamp(20px,5vw,64px)}header .eyebrow{text-transform:uppercase;letter-spacing:.16em;font-size:11px;color:#9dd8c7}
-h1{font-size:clamp(26px,4vw,42px);line-height:1.05;margin:10px 0 8px;letter-spacing:-.03em}h2{font-size:20px;margin:0 0 10px}h3{font-size:15px;margin:18px 0 8px}
-main{max-width:1180px;margin:0 auto;padding:28px 20px 60px}.meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;color:#c8d9d4;font-size:12px}
-.pill{border:1px solid #3a5c5b;border-radius:999px;padding:4px 9px}.card{background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:22px;margin:18px 0;box-shadow:0 8px 24px #17302a0a}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:18px 0}.stat{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:14px}.stat span{display:block;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em}.stat strong{font-size:20px}
-.top{border-left:5px solid var(--red);background:#fff8f4}.score{font-size:12px;color:var(--muted)}.bar{height:8px;background:#e8e2d8;border-radius:99px;overflow:hidden;margin:8px 0 14px}.bar i{display:block;height:100%;background:linear-gradient(90deg,#1b7f5f,#b7791f)}
-.finding{border-top:1px solid var(--line);padding:18px 0}.finding:first-child{border-top:0}.finding h3{margin:0;font-size:17px}.finding .fix{background:#f1f8f4;border:1px solid #cfe7da;border-radius:10px;padding:10px 12px;margin:12px 0}
-.evidence{margin:8px 0 0;padding-left:18px;color:var(--muted)}table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;vertical-align:top;padding:9px 8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em}
-.tag{display:inline-block;background:#eef4f1;border:1px solid #d8e5df;border-radius:6px;padding:2px 6px;font-size:11px}.mono,code,pre{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}.value{font-family:ui-monospace,Consolas,monospace;font-size:12px;max-width:280px;word-break:break-word}
-.muted{color:var(--muted)}.warning{background:#fff5d9;border:1px solid #e7c76e;padding:12px 14px;border-radius:10px;margin:14px 0}.warn{color:var(--red);font-size:12px}
-.timeline{list-style:none;padding:0;margin:0}.timeline li{display:grid;grid-template-columns:160px 1fr auto;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)}
-.actions, .manual{padding-left:22px}.actions li{margin:10px 0}.command{background:#102d30;color:#d7f2e8;padding:12px;border-radius:8px;overflow:auto;font-size:12px}
-footer{max-width:1180px;margin:0 auto;padding:20px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}a{color:var(--green)}
-@media print{body{background:#fff}header{background:#fff;color:#000;border-bottom:2px solid #000}header .eyebrow,.pill{color:#333}.card{box-shadow:none;break-inside:avoid}.top{border-left-color:#000}.warning{border:1px solid #000}footer{break-before:page}}
+${BRAND_CSS}
+${REPORT_CSS}
 </style>
 </head>
 <body>
-<header>
-  <div class="eyebrow">Envidence case file · generated locally</div>
-  <h1>${esc(data.case?.title ?? `Run ${data.run.id}`)}</h1>
-  <div class="muted">${esc(data.case?.summary ?? "Machine change evidence and ranked hypotheses.")}</div>
-  <div class="meta">
-    <span class="pill">${esc(data.case?.id ?? data.run.id)}</span>
-    <span class="pill">${esc(data.fingerprint ?? "no fingerprint")}</span>
-    <span class="pill">redaction: ${esc(data.redaction)}</span>
-    <span class="pill">${esc(data.envidenceVersion)}</span>
-    <span class="pill">${esc(formatTimestamp(Date.parse(data.generatedAt)))}</span>
-  </div>
+<header class="top">
+  <div class="brand">${logo}<span>Envidence report</span></div>
+  <button type="button" class="theme" id="theme" aria-label="Switch light or dark">Dark</button>
 </header>
 <main>
-  ${redactionWarning}
-  <div class="grid">
-    <div class="stat"><span>Command</span><strong class="mono">${esc(truncate(data.run.command, 80))}</strong></div>
-    <div class="stat"><span>Exit</span><strong>${esc(String(data.run.exitCode ?? "?"))}</strong></div>
-    <div class="stat"><span>Duration</span><strong>${esc(formatDuration(data.run.durationMs))}</strong></div>
-    <div class="stat"><span>Changes</span><strong>${data.changes.length}</strong></div>
-    <div class="stat"><span>Reference</span><strong class="mono">${esc(data.reference.id)}</strong></div>
-  </div>
-  <section class="card top">
-    <div class="score">TOP SUSPECT · ${esc(top?.confidence ?? "none")} confidence · ${top?.score ?? 0}/100</div>
-    <h2>${esc(top?.title ?? "No ranked hypothesis")}</h2>
-    <p>${esc(top?.description ?? "No non-volatile machine changes were observed during the command window.")}</p>
-    <div class="bar"><i style="width:${Math.max(2, top?.score ?? 0)}%"></i></div>
-    ${top ? `<p class="muted">${esc(top.fix)}</p>` : ""}
-  </section>
-  <section class="card"><h2>Ranked hypotheses</h2><p class="muted">Hypotheses, not proof. Evidence is shown so you can verify it.</p>${findingsHtml}</section>
-  <section class="card"><h2>Observed changes</h2><p class="muted">Pre-existing means the difference existed before the command window; observed-during means it appeared inside it.</p><div style="overflow:auto"><table><thead><tr><th>Category</th><th>Change</th><th>Origin</th><th>Before</th><th>After</th></tr></thead><tbody>${changesHtml}</tbody></table></div></section>
-  ${rollbackHtml}
-  <section class="card"><h2>Timeline</h2>${timelineHtml}</section>
-  <section class="card"><h2>Run</h2><table><tbody>
-    <tr><th>Command</th><td class="mono">${esc(data.run.command)}</td></tr>
-    <tr><th>Exit</th><td>${esc(String(data.run.exitCode ?? "?"))} ${esc(data.run.signal ?? "")}</td></tr>
-    <tr><th>Started</th><td>${esc(formatTimestamp(data.run.startedAt))}</td></tr>
-    <tr><th>Reference</th><td class="mono">${esc(data.reference.id)} (${esc(data.reference.source)})</td></tr>
-    ${data.run.errorLine ? `<tr><th>Error</th><td class="mono">${esc(data.run.errorLine)}</td></tr>` : ""}
-  </tbody></table></section>
-  <p class="muted">Generated locally. No data left this machine. Envidence does not make network calls, collect telemetry, or use an LLM.</p>
+  <p class="kicker"><code>${esc(id)}</code> · ${esc(formatTimestamp(Date.parse(data.generatedAt)))} · redaction: ${esc(data.redaction)}</p>
+  <h1>${esc(title)}</h1>
+  <p class="lede">${inlineCode(esc(reportSummary(data)))}</p>
+  ${data.run.errorLine ? `<pre class="error">${esc(data.run.errorLine)}</pre>` : ""}
+  ${warning}
+  ${sections.join("\n")}
 </main>
 <footer>
-  <div><strong>Reproduce:</strong> <code>${esc(repro)}</code></div>
-  <div>Envidence ${esc(data.envidenceVersion)} · schema ${data.schemaVersion} · store ${esc(data.store)}</div>
+  <p>Generated locally. No data left this machine. Envidence makes no network calls and has no telemetry.</p>
+  <p>To see this in a terminal: <code>${esc(data.case ? `evd why ${data.case.id}` : `evd show ${data.run.id}`)}</code>. Envidence ${esc(data.envidenceVersion)}, report schema ${data.schemaVersion}.</p>
 </footer>
 <script id="envidence-data" type="application/json">${jsonForHtml(data)}</script>
-<script>
-(function(){const el=document.getElementById('envidence-data');if(!el)return;try{const d=JSON.parse(el.textContent);document.documentElement.dataset.case=d.case?.id||d.run.id;}catch(e){}})();
-</script>
+<script>${REPORT_JS}</script>
 </body>
 </html>`;
 }
 
-export function writeReport(
-  file: string,
-  data: ReportData,
-): { file: string; bytes: number } {
+function changeMark(change: Change): { mark: string; kind: string } {
+  if (change.kind === "added") return { mark: "+", kind: "add" };
+  if (change.kind === "removed") return { mark: "-", kind: "remove" };
+  return { mark: "~", kind: "change" };
+}
+
+function changeList(changes: Change[]): string {
+  return `<ul class="diff">${changes
+    .map((change) => {
+      const { mark, kind } = changeMark(change);
+      return `<li class="${kind}"><span class="gutter" aria-hidden="true">${mark}</span><div><div class="what">${esc(change.label)} <span class="cat">${esc(change.category)}</span></div><div class="vals">${esc(truncate(change.summary, 300))}</div></div></li>`;
+    })
+    .join("")}</ul>`;
+}
+
+function renderLead(finding: Finding): string {
+  return `<li class="lead">
+  <div class="lead-head"><h3>${esc(finding.title)}</h3><span class="conf conf-${esc(finding.confidence)}">${esc(finding.confidence)}, ${finding.score}/100</span></div>
+  <p>${esc(finding.description)}</p>
+  <div class="ba"><span>before</span> ${renderValue(finding.before)}<span>after</span> ${renderValue(finding.after)}</div>
+  <p class="fix"><strong>Try:</strong> ${esc(finding.fix)}</p>
+  ${
+    finding.evidence.length > 0
+      ? `<details><summary>Why this ranks here</summary><ul>${finding.evidence.map((item) => `<li>${esc(item)}</li>`).join("")}</ul></details>`
+      : ""
+  }
+</li>`;
+}
+
+function renderPlan(data: ReportData): string {
+  const plan = data.rollbackPlan;
+  if (!plan || (plan.actions.length === 0 && plan.manual.length === 0)) return "";
+  const automatic = plan.actions.filter((action) => canApplyAutomatically(action).ok);
+  const scriptOnly = plan.actions.filter((action) => !canApplyAutomatically(action).ok);
+  const list = (items: typeof plan.actions) =>
+    `<ul class="steps">${items
+      .map(
+        (action) =>
+          `<li><strong>${esc(action.title)}</strong>${action.requiresAdmin ? ' <span class="flag">needs admin</span>' : ""}<div class="quiet">${esc(action.description)}</div></li>`,
+      )
+      .join("")}</ul>`;
+  const target = data.case ? `--case ${data.case.id}` : `--run ${data.run.id}`;
+  return `<section id="restore">
+  <h2>Putting it back</h2>
+  <p class="quiet">A plan only. Nothing here has been run. Envidence only changes your own user settings, and only after you confirm in the terminal.</p>
+  ${automatic.length > 0 ? `<h3>Envidence can do these</h3>${list(automatic)}` : ""}
+  ${scriptOnly.length > 0 ? `<h3>In the script, for you to review and run</h3>${list(scriptOnly)}` : ""}
+  ${
+    plan.manual.length > 0
+      ? `<h3>By hand</h3><ul class="steps">${plan.manual.map((step) => `<li>${esc(step)}</li>`).join("")}</ul>`
+      : ""
+  }
+  <pre class="cmd">evd restore ${esc(target)}
+evd restore ${esc(target)} --script restore.ps1
+evd restore ${esc(target)} --apply</pre>
+</section>`;
+}
+
+function renderAllChanges(data: ReportData, backgroundCount: number): string {
+  if (data.changes.length === 0) return "";
+  const duringSet = new Set(data.during.map((change) => change.signature));
+  const rows = data.changes
+    .map((change) => {
+      const { mark, kind } = changeMark(change);
+      const group = change.volatile ? "background" : change.scope === "session" ? "terminal" : "machine";
+      const when = duringSet.has(change.signature) ? "during" : "before";
+      return `<tr class="${kind}" data-group="${group}" data-cat="${esc(change.category)}">
+  <td class="gutter" aria-hidden="true">${mark}</td>
+  <td>${esc(change.label)}<div class="path">${esc(change.path)}</div></td>
+  <td>${esc(change.category)}</td>
+  <td>${when === "during" ? "while it ran" : "before"}</td>
+  <td>${group === "terminal" ? "this terminal" : group}</td>
+  <td class="v">${renderValue(change.before)}</td>
+  <td class="v">${renderValue(change.after)}</td>
+</tr>`;
+    })
+    .join("\n");
+  const categories = [...new Set(data.changes.map((change) => change.category))].sort();
+  return `<section id="all">
+  <h2>Everything recorded</h2>
+  <p class="quiet">${plural(data.changes.length, "difference")} in total, ${plural(backgroundCount, "background change")} among them (ports, clocks, editor variables). Background changes are hidden until you ask for them.</p>
+  <div class="filters" role="group" aria-label="Filter">
+    <button type="button" data-filter="machine" aria-pressed="true">Machine</button>
+    <button type="button" data-filter="terminal" aria-pressed="false">This terminal</button>
+    <button type="button" data-filter="background" aria-pressed="false">Background</button>
+    <button type="button" data-filter="all" aria-pressed="false">All</button>
+    <select id="cat" aria-label="Category"><option value="">All categories</option>${categories
+      .map((category) => `<option>${esc(category)}</option>`)
+      .join("")}</select>
+  </div>
+  <div class="scroll"><table class="all">
+  <thead><tr><th aria-label="Kind"></th><th>Change</th><th>Category</th><th>When</th><th>Where</th><th>Before</th><th>After</th></tr></thead>
+  <tbody>${rows}</tbody>
+  </table></div>
+  <p class="quiet empty-filter" hidden>Nothing matches this filter.</p>
+</section>`;
+}
+
+function renderValue(value: JsonValue | undefined): string {
+  if (value === null || value === undefined) return `<span class="none">none</span>`;
+  if (typeof value === "object" && !Array.isArray(value) && value.secret === true) {
+    return `<span class="none">hidden value</span>`;
+  }
+  if (typeof value === "string") return `<code>${esc(truncate(value, 300))}</code>`;
+  return `<code>${esc(truncate(JSON.stringify(value), 300))}</code>`;
+}
+
+function inlineCode(escaped: string): string {
+  return escaped.replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
+function capitalize(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+const REPORT_CSS = `
+*{box-sizing:border-box}
+html{background:var(--paper);color:var(--ink);font:16px/1.6 var(--font-sans);-webkit-text-size-adjust:100%}
+body{margin:0}
+code,pre{font-family:var(--font-mono);font-size:.875em}
+a{color:var(--accent)}
+.top{display:flex;align-items:center;justify-content:space-between;max-width:960px;margin:0 auto;padding:20px 24px 0}
+.brand{display:flex;align-items:center;gap:10px;font-weight:600;font-size:14px;color:var(--ink-soft)}
+.logo{width:24px;height:24px;display:block}
+.theme{font:inherit;font-size:13px;color:var(--muted);background:none;border:1px solid var(--rule);border-radius:var(--radius);padding:4px 10px;cursor:pointer}
+.theme:hover{color:var(--ink);border-color:var(--muted)}
+main{max-width:960px;margin:0 auto;padding:32px 24px 48px}
+.kicker{margin:0;color:var(--muted);font-size:13px}
+.kicker code{font-size:12px}
+h1{font-size:clamp(28px,4vw,40px);line-height:1.15;letter-spacing:-.01em;margin:8px 0 12px;font-weight:600;text-wrap:balance}
+.lede{font-size:18px;color:var(--ink-soft);max-width:68ch;margin:0 0 20px}
+.lede code{background:var(--paper-raised);padding:1px 5px;border-radius:4px}
+h2{font-size:20px;margin:0 0 6px;font-weight:600}
+h3{font-size:15px;margin:18px 0 6px;font-weight:600}
+section{border-top:1px solid var(--rule);padding:28px 0 8px;margin-top:28px}
+.quiet{color:var(--muted);margin:0 0 12px;max-width:72ch}
+.error{background:var(--remove-soft);border-left:3px solid var(--remove);padding:10px 14px;margin:0 0 16px;white-space:pre-wrap;word-break:break-word;border-radius:0 var(--radius) var(--radius) 0}
+.warning{border:1px solid var(--change);background:var(--change-soft);padding:10px 14px;border-radius:var(--radius)}
+.note{color:var(--ink-soft);font-size:14px;background:var(--paper-raised);padding:10px 14px;border-radius:var(--radius);margin:24px 0 0}
+.diff{list-style:none;margin:8px 0 0;padding:0;border:1px solid var(--rule);border-radius:var(--radius);overflow:hidden;background:var(--paper-raised)}
+.diff li{display:grid;grid-template-columns:28px 1fr;gap:0;border-top:1px solid var(--rule);padding:8px 12px 8px 0}
+.diff li:first-child{border-top:0}
+.gutter{font-family:var(--font-mono);font-weight:600;text-align:center}
+.add .gutter{color:var(--add)}.remove .gutter{color:var(--remove)}.change .gutter{color:var(--change)}
+.diff li.add{box-shadow:inset 3px 0 var(--add)}.diff li.remove{box-shadow:inset 3px 0 var(--remove)}.diff li.change{box-shadow:inset 3px 0 var(--change)}
+.what{font-weight:500}
+.cat{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
+.vals{font-family:var(--font-mono);font-size:13px;color:var(--ink-soft);word-break:break-word}
+.leads{margin:8px 0 0;padding-left:22px}
+.lead{padding:4px 0 14px}
+.lead::marker{color:var(--muted);font-weight:600}
+.lead-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}
+.lead h3{margin:0;font-size:17px}
+.lead p{margin:6px 0}
+.conf{font-size:12px;color:var(--muted);font-family:var(--font-mono)}
+.conf-high{color:var(--remove)}
+.ba{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:13px;margin:8px 0;word-break:break-word}
+.ba span{color:var(--muted)}
+.fix{background:var(--accent-soft);padding:8px 12px;border-radius:var(--radius)}
+details{margin:6px 0}
+summary{cursor:pointer;color:var(--muted);font-size:14px}
+summary:hover{color:var(--ink)}
+details ul{margin:6px 0;padding-left:20px;color:var(--ink-soft);font-size:14px}
+.steps{padding-left:20px;margin:6px 0}
+.steps li{margin:6px 0}
+.flag{font-size:12px;color:var(--change);border:1px solid currentColor;border-radius:4px;padding:0 5px}
+.cmd{background:var(--code-bg);color:var(--code-ink);padding:12px 14px;border-radius:var(--radius);overflow:auto;line-height:1.7}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.filters button,.filters select{font:inherit;font-size:13px;color:var(--ink-soft);background:var(--paper);border:1px solid var(--rule);border-radius:var(--radius);padding:4px 10px;cursor:pointer}
+.filters button[aria-pressed="true"]{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.scroll{overflow:auto;border:1px solid var(--rule);border-radius:var(--radius)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;vertical-align:top;padding:7px 10px;border-top:1px solid var(--rule)}
+thead th{border-top:0;color:var(--muted);font-weight:500;background:var(--paper-raised);position:sticky;top:0}
+td.gutter{width:24px;padding-right:0}
+.path{font-family:var(--font-mono);font-size:12px;color:var(--muted);word-break:break-all}
+td.v{max-width:260px;word-break:break-word}
+.none{color:var(--muted);font-style:italic}
+.facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:8px 0 16px}
+.facts dt{color:var(--muted)}
+.facts dd{margin:0;word-break:break-word}
+.raw pre{background:var(--paper-raised);padding:12px;border-radius:var(--radius);overflow:auto;max-height:480px;font-size:12px}
+footer{max-width:960px;margin:0 auto;padding:20px 24px 40px;border-top:1px solid var(--rule);color:var(--muted);font-size:13px}
+footer p{margin:4px 0}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (max-width:640px){main{padding-top:20px}.lede{font-size:16px}.facts{grid-template-columns:1fr}.facts dt{margin-top:6px}}
+@media print{
+  :root{color-scheme:light}
+  html{background:#fff;color:#000;font-size:12px}
+  .theme,.filters,.empty-filter{display:none}
+  section{break-inside:auto}
+  .lead,.diff li{break-inside:avoid}
+  tr{display:table-row!important}
+  details>*{display:block}
+  .scroll{overflow:visible;border:0}
+  .cmd{background:#f2f2f2;color:#000}
+}
+`;
+
+const REPORT_JS = `
+(function(){
+  var root=document.documentElement,btn=document.getElementById("theme");
+  function dark(){return root.dataset.theme?root.dataset.theme==="dark":matchMedia("(prefers-color-scheme: dark)").matches}
+  function label(){btn.textContent=dark()?"Light":"Dark"}
+  try{var saved=localStorage.getItem("envidence-theme");if(saved)root.dataset.theme=saved}catch(e){}
+  label();
+  btn.addEventListener("click",function(){root.dataset.theme=dark()?"light":"dark";try{localStorage.setItem("envidence-theme",root.dataset.theme)}catch(e){}label()});
+  var group="machine",cat="",rows=[].slice.call(document.querySelectorAll("table.all tbody tr")),empty=document.querySelector(".empty-filter");
+  function apply(){var shown=0;rows.forEach(function(r){var ok=(group==="all"||r.dataset.group===group)&&(!cat||r.dataset.cat===cat);r.hidden=!ok;if(ok)shown++});if(empty)empty.hidden=shown>0||rows.length===0}
+  [].forEach.call(document.querySelectorAll("[data-filter]"),function(b){b.addEventListener("click",function(){group=b.dataset.filter;[].forEach.call(document.querySelectorAll("[data-filter]"),function(o){o.setAttribute("aria-pressed",String(o===b))});apply()})});
+  var sel=document.getElementById("cat");if(sel)sel.addEventListener("change",function(){cat=sel.value;apply()});
+  apply();
+  var raw=document.getElementById("raw"),data=document.getElementById("envidence-data");
+  var details=raw&&raw.closest("details");
+  if(details)details.addEventListener("toggle",function(){if(details.open&&!raw.textContent){try{raw.textContent=JSON.stringify(JSON.parse(data.textContent),null,2)}catch(e){raw.textContent=data.textContent}}});
+  window.addEventListener("beforeprint",function(){[].forEach.call(document.querySelectorAll("details"),function(d){d.open=true})});
+})();
+`;
+export function writeReport(file: string, data: ReportData): { file: string; bytes: number } {
   const html = renderReportHtml(data);
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, html, "utf8");
   return { file, bytes: Buffer.byteLength(html) };
-}
-
-function renderFinding(finding: Finding): string {
-  return `<article class="finding">
-    <div class="score">#${finding.rank} · ${esc(finding.confidence)} confidence · ${finding.score}/100 · ${esc(finding.rule)}</div>
-    <h3>${esc(finding.title)}</h3>
-    <p>${esc(finding.description)}</p>
-    <div class="mono value">before ${renderValue(finding.before)} &nbsp; → &nbsp; after ${renderValue(finding.after)}</div>
-    <div class="fix"><strong>Fix:</strong> ${esc(finding.fix)}</div>
-    <ul class="evidence">${finding.evidence.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
-  </article>`;
-}
-
-function renderValue(value: JsonValue | undefined): string {
-  if (value === null || value === undefined) return `<span class="muted">(unset)</span>`;
-  if (typeof value === "object" && !Array.isArray(value) && value.secret === true) {
-    return `<span class="muted">&lt;redacted&gt;</span>`;
-  }
-  if (typeof value === "string") return esc(value);
-  return esc(truncate(JSON.stringify(value), 220));
 }
 
 function errorLine(run: RunRecord): string | null {
@@ -360,7 +588,13 @@ function redactReportData(
 
   const walk = (value: unknown, key = ""): unknown => {
     if (typeof value === "string") {
-      if (key === "category" || key === "rule" || key === "confidence" || key === "type" || key === "status") {
+      if (
+        key === "category" ||
+        key === "rule" ||
+        key === "confidence" ||
+        key === "type" ||
+        key === "status"
+      ) {
         return value;
       }
       let out = value;

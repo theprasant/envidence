@@ -4,26 +4,13 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D24-0f766e)](https://nodejs.org)
 [![License](https://img.shields.io/badge/license-MIT-0f766e)](https://github.com/theprasant/envidence/blob/main/LICENSE)
 
-Git tells you what changed in your code. Envidence tells you what changed on the machine around it.
+Envidence is a command line tool for bugs that are not in your code. It saves snapshots of your dev machine, and
+when a command that used to pass starts failing, it shows you which tool versions, PATH entries, env vars, global
+packages or config files are different now.
 
-Envidence is a local CLI for the failures Git cannot explain. It snapshots the parts of a development environment that Git does not track, records what changed while a command ran, ranks the likely causes of a failure, and produces an evidence report and a reversible plan.
+Everything stays on your machine. There is no account, no telemetry and no network access.
 
-It is useful when:
-
-- `npm test` passed yesterday and fails today, but your source tree has not changed.
-- A command works in one shell and fails in another.
-- A global package, runtime, service, or PATH entry changed.
-- You need to attach useful evidence to a bug report without sending your whole machine state.
-
-Everything stays on your machine. There is no account, cloud service, telemetry, or LLM.
-
-[Documentation](https://envidence.prasant.dev/docs/) | [npm](https://www.npmjs.com/package/envidence) | [GitHub](https://github.com/theprasant/envidence)
-
-## Requirements
-
-- Node.js 24 or newer
-- Windows 10 or 11 for the full collector set
-- macOS and Linux use a smaller POSIX collector set
+[Documentation](https://envidence.prasant.dev/docs/) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 ## Install
 
@@ -31,313 +18,155 @@ Everything stays on your machine. There is no account, cloud service, telemetry,
 npm install -g envidence
 ```
 
-This installs two equivalent commands:
+Node.js 24 or newer is needed. Windows 10 and 11 get the most coverage. macOS and Linux work with fewer
+collectors, see [Limitations](https://envidence.prasant.dev/docs/limitations/).
 
-```sh
-envidence --help
-evd --help
+`evd` and `envidence` are the same command.
+
+## What it looks like
+
+Someone switched Node versions with nvm on Monday. On Thursday the tests fail:
+
+```text
+$ evd run -- npm test
+✔ Before: SNAP-7Q2K4M (2.1s)
+
+ FAIL  src/parse.test.ts
+   TypeError: structuredClone is not a function
+x Command finished in 6.4s, exit code 1
+✔ After: SNAP-7Q2K5A (2.0s)
+
+RUN-7Q2K4N  exit 1  6.4s, just now
+
+  While it ran  nothing changed on the machine.
+
+  Before it ran  2 differences from your last save (SNAP-7P9X1C "friday", 3 days ago)
+  ~ node version (tools)
+      24.11.1 -> 16.20.2
+  ~ User PATH order changed (path)
+      moved C:\Users\me\AppData\Local\nvm\v16.20.2 from position 9 to 1
+
+Leads, strongest first
+   1. Node.js version jumped  high 84/100
+      Node.js 24.11.1 -> 16.20.2.
+      try    Pin node to 24.11.1 or use the version this project expects.
+   2. PATH changed  low 31/100
+
+Opened CASE-20261123-4B1E.
 ```
 
-You can also run it without a global install:
+It splits what changed into two parts: what the command itself changed while it ran, and what was already
+different compared with the last time things worked. Differences that only exist in the current terminal, such as
+a VS Code terminal with its own PATH, are listed separately so they do not drown out real changes.
+
+## Getting started
 
 ```sh
-npx envidence --help
+evd init                 # create the store and save the first snapshot
+evd run -- npm test      # run a command and record what changed around it
+evd why                  # explain the latest failure
 ```
 
-## Quick start
-
-Run Envidence from the project you want to investigate.
+The commands are modelled on git, so most of them will feel familiar:
 
 ```sh
-cd /path/to/project
-
-# Create the local store and mark the first snapshot as the known-good baseline.
-evd init --label "Known good"
-
-# Run the command you want to observe.
-evd watch -- npm test
+evd save -m "before upgrade"   # like git commit
+evd status                     # what changed since the last save
+evd diff                       # last save against now
+evd log                        # snapshot history
+evd tag good                   # mark the latest snapshot as known good
+evd show CASE-20261123-4B1E    # a failure, run or snapshot
 ```
 
-`evd watch` records the machine state before and after the command. If the command fails, it opens a case and prints the strongest changes it found. If it passes, the run is recorded and no case is opened. The command's exit code is preserved.
-
-If the command failed, review the latest case:
+Envidence can only compare against what it recorded. Save while things work, or install the optional
+[shell hook](https://envidence.prasant.dev/docs/shell-hook/), which saves when you change into a project folder
+and something is different:
 
 ```sh
-evd why
+evd hook print     # see what it would add to your profile
+evd hook install
 ```
 
-List cases and inspect one:
+To see everything without touching your machine, run `evd demo`. It uses made-up data in its own folder.
+
+## Sharing and comparing
+
+`evd report` writes one HTML file about a failure that you can attach to an issue. It works offline and removes
+secrets, your home folder and the computer name by default. Use `--redact strict` for public issues.
+
+`evd export` and `evd compare` answer the question "it works on their machine". Export writes tool versions,
+packages and env var names (with values hashed) to a file, and compare shows what differs:
 
 ```sh
-evd case list
-evd case show CASE-...
+evd export -o mine.json         # on the machine where it works
+evd compare mine.json           # on the machine where it does not
 ```
 
-When a command fails, a common workflow looks like this:
+## Putting things back
 
 ```sh
-# Work on the problem, then run the failing command again.
-evd watch -- npm test
-
-# Read the ranked leads.
-evd why
-
-# Create a report you can attach to an issue.
-evd report --case CASE-... --out envidence-case.html
-
-# Preview a fix without changing anything.
-evd rollback --case CASE-... --dry-run
+evd restore --case CASE-20261123-4B1E                        # print the plan, change nothing
+evd restore --case CASE-20261123-4B1E --script restore.ps1   # save every step as a script
+evd restore --case CASE-20261123-4B1E --apply                # apply the safe part
+evd undo                                                     # reverse it
 ```
 
-If the failure is already happening and you do not have a known-good snapshot, take a snapshot now and use `evd watch` for future commands. Envidence cannot reconstruct a machine state it never recorded.
+`--apply` only touches your own user account: user env vars and PATH, global npm packages, VS Code extensions and
+config files in your home folder. Machine-wide settings, services and anything that needs administrator rights go
+into the script for you to read and run. Before applying, Envidence asks you to confirm, saves a snapshot, and
+stops if the machine changed since the plan was made.
 
-### Try the demo
+## Dashboard
 
-If you want to see the whole flow without reading your machine, run the built-in demo:
+`evd ui` opens a local, read-only dashboard with the same information. It listens on `127.0.0.1` only and needs a
+one-time key from the link it opens.
 
-```sh
-evd demo --reset
-```
+## Privacy
 
-The demo uses isolated fixture data in `<store>/demo`. It does not scan live system state.
+The store is one folder: `%LOCALAPPDATA%\Envidence` on Windows, `~/.local/share/envidence` elsewhere. Set
+`ENVIDENCE_HOME` or pass `--store` to use another. Values that look like secrets are kept as a salted hash and a
+length, and secrets in command output are removed before it is stored. Delete the folder and everything is gone.
+The details are on the [privacy page](https://envidence.prasant.dev/docs/privacy/).
 
 ## Commands
 
-| Command | What it does |
-|---|---|
-| `evd init` | Create the store and take the first full snapshot |
-| `evd snap` | Take a snapshot without running a command |
-| `evd watch -- <command>` | Snapshot, run a command, snapshot again, and explain failures |
-| `evd why` | Rank the likely causes of a run or case |
-| `evd diff` | Compare two snapshots |
-| `evd log` | List recent snapshots, runs, or cases |
-| `evd case list` | List investigation cases |
-| `evd case show <id>` | Show a case, its findings, and its changes |
-| `evd case close <id>` | Close a case with a summary |
-| `evd baseline set` | Mark a snapshot as the known-good reference |
-| `evd baseline show` | Show the active baseline and current drift |
-| `evd fingerprint` | Print a stable fingerprint of tracked machine state |
-| `evd report` | Write a self-contained HTML report |
-| `evd rollback` | Plan or apply a reversal of machine changes |
-| `evd undo` | Undo a previously applied rollback |
-| `evd ui` | Open the local dashboard |
-| `evd doctor` | Check store health, baselines, warnings, and collectors |
-| `evd config` | Read or update configuration |
-| `evd prune` | Remove old unprotected snapshots |
-| `evd demo` | Open the isolated deterministic demo |
+| Command                  | What it does                                         |
+| ------------------------ | ---------------------------------------------------- |
+| `evd init`               | create the store and save the first snapshot         |
+| `evd save [-m label]`    | save a snapshot                                      |
+| `evd status`             | what changed since your last save                    |
+| `evd diff [from] [to]`   | compare two snapshots, or one with now               |
+| `evd log`                | list snapshots, runs or failures                     |
+| `evd tag good [id]`      | mark a snapshot as known good                        |
+| `evd run -- <command>`   | run a command and record what changed around it      |
+| `evd why [id]`           | explain a failure, strongest lead first              |
+| `evd show [id]`          | show a failure, run or snapshot                      |
+| `evd report`             | write a single HTML file about a failure             |
+| `evd export` / `compare` | compare this machine with another one                |
+| `evd ui`                 | open the local dashboard                             |
+| `evd restore`            | plan how to put the machine back, `--apply` to do it |
+| `evd undo`               | reverse the last restore                             |
+| `evd hook`               | install or remove the shell hook                     |
+| `evd doctor`             | check the store and collectors                       |
+| `evd config`             | read or change settings                              |
+| `evd gc`                 | delete old snapshots, dry run unless `--yes`         |
+| `evd demo`               | try it on sample data                                |
 
-Run `evd --help` or `evd <command> --help` for every option. Global options are `--store <path>`, `--json`, `--quiet`, and `--verbose`.
+`evd <command> --help` lists every option, and the
+[command reference](https://envidence.prasant.dev/docs/commands/) has the same text. The 1.0 names (`snap`,
+`watch`, `baseline`, `rollback`, `prune`) still work.
 
-### `evd init`
+## Limits
 
-```sh
-evd init
-evd init --label "Clean install"
-evd init --fast
-```
-
-`init` creates the local store, takes a full snapshot, and marks it as the active baseline unless you pass `--no-baseline`. Use `--fast` for a quicker snapshot with fewer collectors.
-
-### `evd snap`
-
-```sh
-evd snap
-evd snap --fast --label "Before upgrade"
-evd snap --full --pin
-```
-
-A snapshot records the machine at one point in time. Pinned snapshots are protected from pruning.
-
-### `evd watch`
-
-```sh
-evd watch -- npm test
-evd watch --full -- npm run build
-evd watch --timeout 300 -- npm run test:e2e
-evd watch --no-why -- npm install
-```
-
-`watch` takes a fast snapshot by default, runs the command, takes another snapshot, and compares them. Add `--full` when the failure may involve a collector that is not in the fast profile.
-
-`--capture-output` keeps more of the command's stdout and stderr. The default output tails are bounded, and recognized secrets are redacted in reports. If a command prints secrets, do not capture its output.
-
-### `evd why`
-
-```sh
-evd why
-evd why --case CASE-...
-evd why --run RUN-...
-evd why --since 2h
-evd why --all
-```
-
-When `watch` records a run, it selects a reference in this order: the last successful run of the same command in the same project, the active baseline, then the most recent snapshot before the command window. If none is available, it uses the pre-command snapshot. `--since` overrides the reference. `--all` includes volatile changes such as free disk space and short-lived ports.
-
-Findings are ranked leads, not proof. A high score means a change is worth checking first, not that it caused the failure.
-
-### `evd diff`
-
-```sh
-evd diff
-evd diff SNAP-1 SNAP-2
-evd diff --category packages,path
-evd diff --search typescript
-```
-
-Diffs are grouped by category and distinguish changes observed during a command window from changes that were already present.
-
-### `evd baseline`
-
-```sh
-evd baseline set latest --label "Known good"
-evd baseline show
-evd baseline list
-evd baseline accept
-```
-
-A baseline is the reference Envidence uses when deciding whether a change is new. Set one after a known-good test run or a clean install.
-
-### `evd report`
-
-```sh
-evd report --case CASE-... --out envidence-case.html
-evd report --case CASE-... --redact strict --out envidence-case.html
-evd report --case CASE-... --redact none --open
-```
-
-The report is one offline HTML file with inline styles, scripts, and data. It has no remote assets.
-
-| Redaction | Removes |
-|---|---|
-| `standard` (default) | Home directory, project path prefixes, hostname, username, and public-looking IPs |
-| `strict` | Also removes project identifiers, branch and commit details, and service names |
-| `none` | Keeps local paths and identifiers. Use only for local review |
-
-Even with `none`, values marked as secrets and recognized token shapes are redacted. Review any report before sharing it.
-
-### `evd rollback`
-
-```sh
-# Preview the plan and write a script. This changes nothing.
-evd rollback --case CASE-... --dry-run --script rollback.ps1
-
-# Apply the plan after reviewing it.
-evd rollback --case CASE-... --apply
-
-# Reverse the last applied rollback.
-evd undo
-```
-
-Rollback can restore environment values, PATH order, selected global packages, VS Code extensions, config files, service state, startup entries, and scheduled-task state. Unsupported changes become manual steps.
-
-Before applying a rollback, Envidence checks that the machine still matches the plan, takes a pinned safety snapshot, and asks for confirmation. Use `evd rollback --dry-run` first.
-
-Real rollback apply and undo have not been validated on a real machine for this release. Test on a disposable machine before relying on them for important state.
-
-### `evd ui`
-
-```sh
-evd ui
-evd ui --port 4317
-evd ui --no-open
-```
-
-The dashboard starts a local server on `127.0.0.1`, prints a session URL, and protects API requests with a per-session token. It is for local review only. Do not expose it through a proxy or port forward.
-
-The dashboard previews and simulates rollback plans and has no apply button. Apply from the CLI for the supported flow.
-
-### `evd doctor` and `evd prune`
-
-```sh
-evd doctor
-evd config list
-evd config set profile fast
-
-evd prune
-evd prune --keep 30 --days 14 --yes
-```
-
-`prune` is a dry run until you pass `--yes`. Pinned snapshots, baselines, snapshots used by runs or cases, and safety snapshots are protected.
-
-## What Envidence records
-
-A full snapshot can include:
-
-- OS, architecture, hostname, username, timezone, uptime, and clock
-- User, machine, and effective environment variables, including secret-like values as hashes
-- PATH order, duplicates, and missing directories
-- Resolved tools and versions such as Node, npm, Python, Rust, .NET, Go, Java, Git, and PowerShell
-- Global packages from npm, pip, cargo, dotnet, and VS Code
-- Services, startup entries, scheduled tasks, installed programs, and hotfixes
-- Listening ports and their owning processes, proxies, DNS, and the hosts file
-- Selected config files such as Git, npm, Cargo, shell profiles, VS Code settings, and project tool configs
-- Project manifests, lockfile hashes, scripts, dependency names, environment key names, likely ports, Compose services, and Git branch and commit information
-
-Envidence does not collect personal documents, browser history or cookies, SSH keys, cloud credentials, keychains, or source file contents. Project scanning skips dependency, build, and vendor directories.
-
-See the [privacy guide](https://envidence.prasant.dev/docs/privacy/) for the full data inventory.
-
-## How it works
-
-1. **Snapshot.** Envidence records normalized machine facts in a local store. Full state is kept in content-addressed blobs, and SQLite holds the searchable index.
-2. **Observe.** `evd watch` compares the state before and after a command. A change can be labeled `pre-existing` or `observed-during` the command window.
-3. **Rank.** Rules combine change type, project relevance, recency, stderr signals, and historical correlation. The result is a ranked list of hypotheses.
-4. **Review.** The case file, dashboard, and report show the evidence behind each lead.
-5. **Plan.** The rollback planner produces typed actions and manual steps. A dry run is the default.
-
-## Local store
-
-The default store location is:
-
-- Windows: `%LOCALAPPDATA%\Envidence`
-- macOS and Linux: `$XDG_DATA_HOME/envidence` or `~/.local/share/envidence`
-
-You can keep evidence inside a project:
-
-```sh
-ENVIDENCE_HOME=./.envidence evd init
-```
-
-On PowerShell:
-
-```powershell
-$env:ENVIDENCE_HOME = "./.envidence"
-evd init
-```
-
-Or use a one-off store path:
-
-```sh
-evd init --store ./.envidence
-```
-
-The store contains environment values, command output, paths, and machine history. Treat it as sensitive local data. The [privacy guide](https://envidence.prasant.dev/docs/privacy/) explains retention and deletion.
-
-## Platform support
-
-Windows 10 and 11 have the full collector set. macOS and Linux have a smaller fallback set for host, environment, PATH, packages, network, and project metadata. Some Windows-only features, including services, scheduled tasks, hotfixes, WSL, and machine-scope rollback, are limited or unavailable.
-
-Node.js 24 or newer is required because the store uses `node:sqlite`.
-
-## Documentation
-
-- [Documentation site](https://envidence.prasant.dev/docs/)
-- [Getting started](https://envidence.prasant.dev/docs/getting-started/)
-- [Command reference](https://envidence.prasant.dev/docs/commands/)
-- [Dashboard](https://envidence.prasant.dev/docs/dashboard/)
-- [Reports](https://envidence.prasant.dev/docs/reports/)
-- [Rollback safety](https://envidence.prasant.dev/docs/rollback/)
-- [Privacy](https://envidence.prasant.dev/docs/privacy/)
-- [Security](https://envidence.prasant.dev/docs/security/)
-- [Limitations](https://envidence.prasant.dev/docs/limitations/)
-- [Changelog](https://github.com/theprasant/envidence/blob/main/CHANGELOG.md)
+Leads are ranked guesses, not proof. Envidence only knows what it read and when it read it, so a cause that
+happened before your reference snapshot will not show up. Read
+[Limitations](https://envidence.prasant.dev/docs/limitations/) before you rely on it.
 
 ## Issues
 
-Report bugs and request features at [github.com/theprasant/envidence/issues](https://github.com/theprasant/envidence/issues).
-
-For security-sensitive reports, read the [security guide](https://envidence.prasant.dev/docs/security/) first and do not attach an unredacted store or report to a public issue.
+Bugs and ideas go to [GitHub issues](https://github.com/theprasant/envidence/issues). For security problems,
+please use private reporting as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT. See [LICENSE](https://github.com/theprasant/envidence/blob/main/LICENSE).
+MIT

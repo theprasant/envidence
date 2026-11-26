@@ -1,28 +1,26 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { formatBytes, formatRelativeTime } from "../core/util.js";
 
 type PruneOptions = {
-  keep: string;
-  days: string;
+  keep?: string;
+  days?: string;
   yes?: boolean;
 };
 
 export function registerPrune(program: Command): void {
   program
-    .command("prune")
-    .description("Delete old unprotected snapshots (dry run by default)")
-    .option("--keep <n>", "always keep the newest N snapshots", "50")
-    .option("--days <n>", "only delete snapshots older than N days", "30")
-    .option("--yes", "actually delete; without this flag prune is a dry run")
+    .command("gc")
+    .alias("prune")
+    .description("Delete old snapshots you did not pin or tag (dry run unless --yes)")
+    .option("--keep <n>", "always keep the newest N snapshots (default: retention.keep, 50)")
+    .option("--days <n>", "only delete snapshots older than N days (default: retention.olderThanDays, 30)")
+    .option("--yes", "actually delete; without it nothing is removed")
     .action(async (options: PruneOptions, command: Command) => {
       await withContext(command, async (context) => {
-        const keep = Math.max(1, Number.parseInt(options.keep, 10) || context.config.retention.keep);
-        const days = Math.max(
-          0,
-          Number.parseInt(options.days, 10) || context.config.retention.olderThanDays,
-        );
+        const keep = Math.max(1, numberOr(options.keep, context.config.retention.keep));
+        const days = Math.max(0, numberOr(options.days, context.config.retention.olderThanDays));
         const dryRun = options.yes !== true;
         const result = context.store.prune({ keep, olderThanDays: days, dryRun });
         if (!dryRun) {
@@ -37,7 +35,7 @@ export function registerPrune(program: Command): void {
           printJson(result);
           return;
         }
-        context.logger.header("Prune");
+        context.logger.header("Clean up");
         context.logger.raw(`  Mode       ${dryRun ? pc.yellow("dry run") : pc.green("delete")}`);
         context.logger.raw(`  Keep       newest ${keep}`);
         context.logger.raw(`  Older than ${days} days`);
@@ -62,4 +60,9 @@ export function registerPrune(program: Command): void {
         }
       });
     });
+}
+
+function numberOr(raw: string | undefined, fallback: number): number {
+  const parsed = raw === undefined ? Number.NaN : Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
 }

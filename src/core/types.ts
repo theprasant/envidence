@@ -1,10 +1,4 @@
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export type JsonObject = { [key: string]: JsonValue };
 
@@ -44,15 +38,7 @@ export type ToolInfo = {
   versionSource: "exec" | "cache" | "unknown";
 };
 
-export type PackageManager =
-  | "npm"
-  | "pip"
-  | "cargo"
-  | "dotnet"
-  | "winget"
-  | "choco"
-  | "scoop"
-  | "vscode";
+export type PackageManager = "npm" | "pip" | "cargo" | "dotnet" | "winget" | "choco" | "scoop" | "vscode";
 
 export type PackageInfo = {
   manager: PackageManager;
@@ -131,6 +117,8 @@ export type ConfigFileInfo = {
 
 export type ShellInfo = {
   current: string;
+  /** Terminal or IDE that launched Envidence, for example "VS Code" or "Windows Terminal". */
+  host?: string;
   psVersion?: string;
   executionPolicy?: string;
   profiles: Array<{ path: string; hash: string | null }>;
@@ -183,6 +171,15 @@ export type ProjectContext = {
   configFiles: Array<{ path: string; hash: string }>;
 };
 
+export type CoverageState = "ok" | "skipped" | "failed";
+
+/**
+ * Which sources a snapshot actually collected. Diffs only compare a fact when its
+ * source is "ok" on both sides, so a skipped or failed collector never shows up as
+ * "everything was removed".
+ */
+export type Coverage = Record<string, CoverageState>;
+
 export type SnapshotWarning = {
   collector: string;
   message: string;
@@ -193,7 +190,16 @@ export type Snapshot = {
   id: string;
   createdAt: string;
   label?: string;
-  trigger: "manual" | "watch" | "schedule" | "agent" | "baseline" | "pre_rollback" | "demo";
+  trigger:
+    | "manual"
+    | "watch"
+    | "schedule"
+    | "agent"
+    | "baseline"
+    | "pre_rollback"
+    | "demo"
+    | "auto"
+    | "status";
   profile: "fast" | "full";
   host: HostInfo;
   env: {
@@ -218,6 +224,7 @@ export type Snapshot = {
   wsl: WslInfo[];
   project: ProjectContext | null;
   warnings: SnapshotWarning[];
+  coverage?: Coverage;
 };
 
 export type Category =
@@ -241,11 +248,17 @@ export type Category =
   | "wsl"
   | "project";
 
+export type ChangeScope = "machine" | "session";
+
 export type Fact = {
   category: Category;
   path: string;
   value: JsonValue;
   volatile?: boolean;
+  /** Coverage key this fact came from, for example "packages.vscode". */
+  source: string;
+  /** "session" facts depend on the terminal Envidence ran in, not on persistent machine state. */
+  scope: ChangeScope;
 };
 
 export type ChangeKind = "added" | "removed" | "changed" | "reordered";
@@ -263,6 +276,7 @@ export type Change = {
   label: string;
   summary: string;
   volatile?: boolean;
+  scope?: ChangeScope;
 };
 
 export type RunRecord = {
@@ -368,6 +382,8 @@ export type RollbackPlan = {
   actions: RollbackAction[];
   manual: string[];
   warnings: string[];
+  /** Set on the plan made by evd undo: the restore it reverses. */
+  undoOf?: string;
 };
 
 export type RollbackRecord = {
@@ -407,7 +423,6 @@ export type Config = {
     hotfixes: boolean;
     vscodeExtensions: boolean;
     wsl: boolean;
-    winget: boolean;
     cargo: boolean;
     dotnet: boolean;
   };
@@ -423,10 +438,6 @@ export type Config = {
   };
   ui: {
     port: number;
-  };
-  rollback: {
-    requireConfirmation: boolean;
-    safetySnapshot: boolean;
   };
   secretPatterns: string[];
 };
@@ -461,7 +472,7 @@ export type SnapshotMeta = {
 
 export type ReferenceInfo = {
   snapshotId: string | null;
-  source: "last-success" | "baseline" | "latest" | "none";
+  source: "last-success" | "baseline" | "saved" | "latest" | "none";
   runId?: string;
   at?: number;
 };

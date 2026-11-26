@@ -1,10 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ConfigFileInfo, SnapshotWarning } from "../core/types.js";
 import { redactConfigContent } from "../core/redact.js";
-import { sha256 } from "../core/util.js";
 import type { Store } from "../core/store.js";
+import type { ConfigFileInfo, SnapshotWarning } from "../core/types.js";
+import { sha256 } from "../core/util.js";
 
 const MAX_CONFIG_BYTES = 256 * 1024;
 
@@ -67,10 +67,7 @@ export function collectConfigs(
   return { configs: items, warnings };
 }
 
-function readConfig(
-  store: Store,
-  candidate: Candidate,
-): { info: ConfigFileInfo; warning?: string } {
+function readConfig(store: Store, candidate: Candidate): { info: ConfigFileInfo; warning?: string } {
   const base: ConfigFileInfo = {
     path: candidate.path,
     scope: candidate.scope,

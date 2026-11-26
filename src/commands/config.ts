@@ -1,14 +1,14 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { configPath, getDotPath, saveConfig, setDotPath } from "../core/config.js";
 
 export function registerConfig(program: Command): void {
-  const config = program.command("config").description("Read or update Envidence configuration");
+  const config = program.command("config").description("Read or change settings");
 
   config
     .command("path")
-    .description("Print the configuration file path")
+    .description("Print where the settings file is")
     .action(async (_options: unknown, command: Command) => {
       await withContext(command, async (context) => {
         if (context.json) {
@@ -21,7 +21,7 @@ export function registerConfig(program: Command): void {
 
   config
     .command("get")
-    .description("Print the configuration or a single value")
+    .description("Print all settings, or one")
     .argument("[path]", "dot path, for example collectors.tasks")
     .action(async (dotPath: string | undefined, _options: unknown, command: Command) => {
       await withContext(command, async (context) => {
@@ -40,7 +40,7 @@ export function registerConfig(program: Command): void {
 
   config
     .command("list")
-    .description("Print the full configuration")
+    .description("Print all settings")
     .action(async (_options: unknown, command: Command) => {
       await withContext(command, async (context) => {
         if (context.json) {
@@ -53,9 +53,9 @@ export function registerConfig(program: Command): void {
 
   config
     .command("set")
-    .description("Set a configuration value")
+    .description("Change a setting")
     .argument("<path>", "dot path, for example profile or collectors.tasks")
-    .argument("<value>", "value to set; booleans, numbers, arrays, and JSON are parsed")
+    .argument("<value>", "new value; true, false, numbers, lists and JSON work")
     .action(async (dotPath: string, rawValue: string, _options: unknown, command: Command) => {
       await withContext(command, async (context) => {
         const updated = setDotPath(context.config, dotPath, rawValue);

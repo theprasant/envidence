@@ -1,6 +1,6 @@
 {
   "name": "envidence",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": {
     "name": "Prasant",
     "url": "https://envidence.prasant.dev/",
@@ -37,7 +37,6 @@
     "evd": "dist/cli.js"
   },
   "files": [
-    "bin",
     "dist",
     "docs/DEMO.md",
     "docs/LIMITATIONS.md",
@@ -52,7 +51,9 @@
   },
   "scripts": {
     "dev": "tsx src/cli.ts",
-    "build": "tsc -p tsconfig.build.json && vite build -c vite.ui.config.ts",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "sync:brand": "node scripts/sync-brand.mjs",
+    "build": "npm run clean && node scripts/sync-brand.mjs && tsc -p tsconfig.build.json && vite build -c vite.ui.config.ts",
     "build:cli": "tsc -p tsconfig.build.json",
     "build:ui": "vite build -c vite.ui.config.ts",
     "typecheck": "tsc --noEmit",
@@ -60,21 +61,20 @@
     "test:watch": "vitest",
     "lint": "biome check .",
     "format": "biome format --write .",
-    "release:check": "npm run typecheck && npm test",
+    "release:check": "npm run typecheck && npm run lint && npm run check:copy && npm test",
     "prepack": "npm run build",
     "prepublishOnly": "npm run release:check",
-    "demo": "npm run build && node dist/cli.js demo"
+    "demo": "npm run build && node dist/cli.js demo",
+    "check:copy": "node scripts/check-copy.mjs src README.md CHANGELOG.md SECURITY.md docs"
   },
   "dependencies": {
     "cli-table3": "^0.6.5",
     "commander": "^15.0.0",
     "cross-spawn": "^7.0.6",
-    "diff": "^9.0.0",
     "fast-glob": "^3.3.3",
     "ora": "^9.4.1",
     "picocolors": "^1.1.1",
-    "yaml": "^2.9.1",
-    "zod": "^4.6.7"
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.2",

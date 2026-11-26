@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { formatBytes, formatRelativeTime } from "../core/util.js";
 
 type Check = {
@@ -12,7 +12,7 @@ type Check = {
 export function registerDoctor(program: Command): void {
   program
     .command("doctor")
-    .description("Check store health, baselines, warnings, and collector configuration")
+    .description("Check the store, the good tag and which collectors work on this machine")
     .action(async (_options: unknown, command: Command) => {
       await withContext(command, async (context) => {
         const stats = context.store.getStats();
@@ -44,15 +44,12 @@ export function registerDoctor(program: Command): void {
           status: baseline ? "ok" : "warn",
           detail: baseline
             ? `${baseline.id} · ${baseline.snapshotId} · ${formatRelativeTime(baseline.createdAt)}`
-            : "No active baseline. Run `evd baseline set`.",
+            : "Nothing is tagged good yet. Run `evd tag good`.",
         });
         checks.push({
           name: "Open cases",
           status: openCases.length > 0 ? "warn" : "ok",
-          detail:
-            openCases.length > 0
-              ? `${openCases.length} open · ${openCases[0]?.id ?? ""}`
-              : "None",
+          detail: openCases.length > 0 ? `${openCases.length} open · ${openCases[0]?.id ?? ""}` : "None",
         });
         checks.push({
           name: "Collectors",

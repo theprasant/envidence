@@ -1,70 +1,49 @@
 # Demo
 
-The demo shows a complete Envidence case without reading your machine. It seeds a small fixture store with three snapshots, two runs, a baseline, and one failure.
+`evd demo` shows a whole failure without reading your machine. It fills a separate store with made-up data: three
+snapshots, a passing and a failing `npm test`, a good tag, and one recorded failure.
 
-Use it when you want to see the case view, report, dashboard, and rollback preview before recording real evidence.
+## Run it
 
-## Requirements
-
-- Node.js 24 or newer
-- Envidence installed with `npm install -g envidence`
-
-## Run the demo
-
-The examples below use `./.envidence` as the base store, so every command points at the same demo files. Omit `--store` to use the default store instead.
+The examples use `./.envidence` so every command points at the same files. Leave out `--store` to use your normal
+store folder instead. The demo always writes to a `demo` folder inside it and leaves the rest alone.
 
 ```sh
 evd demo --reset --store ./.envidence
 ```
 
-The command prints the case and the strongest findings. The fixture tells this story:
+The story in the data:
 
-| Item | Value |
-|---|---|
-| Failure | `npm test` exits with code 1 |
-| Case | `CASE-20261023-7F3A` |
-| Top finding | Global npm package `typescript` changed, 72/100, high confidence |
-| Second finding | PATH order changed, 38/100, low confidence |
-| Hidden change | Free disk space changed |
+| What           | Value                                                            |
+| -------------- | ---------------------------------------------------------------- |
+| Failure        | `npm test` exits with code 1                                     |
+| Case           | `CASE-20261023-7F3A`                                             |
+| Strongest lead | global npm package `typescript` changed, 72/100, high confidence |
+| Second lead    | user PATH order changed, 38/100, low confidence                  |
+| Hidden         | free disk space changed, which counts as background              |
 
-Both findings were present before the command window. The case labels them `pre-existing` so you can see the difference between a change that happened during a command and a change that was already there.
+Both changes happened after the passing run and before the failing one, so they are listed under "before it ran".
+Nothing changed while the command ran.
 
-The demo store is written under `<store>/demo`. With the base store above, that is `./.envidence/demo`. With the default store, it is `%LOCALAPPDATA%\Envidence\demo` on Windows. The demo does not scan live system state while seeding.
+## Look around
 
-## Explore the case
+For these commands `--store` points straight at the demo folder:
 
 ```sh
 evd why --store ./.envidence/demo
-evd case list --store ./.envidence/demo
-evd case show CASE-20261023-7F3A --store ./.envidence/demo
+evd log --cases --store ./.envidence/demo
+evd show CASE-20261023-7F3A --store ./.envidence/demo
+evd restore --case CASE-20261023-7F3A --store ./.envidence/demo
 ```
 
-The `--store` flag here points directly at the demo store. For the `demo` command itself, `--store` is the base directory, and Envidence adds the `demo` child.
-
-Preview the rollback. Nothing is changed:
-
-```sh
-evd rollback --case CASE-20261023-7F3A --dry-run --store ./.envidence/demo
-```
+`evd restore` without `--apply` only prints the plan. Do not apply the demo plan: it describes the made-up
+machine, not yours.
 
 ## Report
-
-Create a self-contained HTML report:
 
 ```sh
 evd demo --report --store ./.envidence --out ./.envidence/demo-report.html
 ```
-
-Or use the existing demo store:
-
-```sh
-evd report --case CASE-20261023-7F3A \
-  --store ./.envidence/demo \
-  --redact standard \
-  --out ./.envidence/demo-report.html
-```
-
-Review the report before sharing it. It contains fixture data, but the same redaction rules apply as with a real case.
 
 ## Dashboard
 
@@ -72,23 +51,22 @@ Review the report before sharing it. It contains fixture data, but the same reda
 evd demo --ui --no-open --store ./.envidence
 ```
 
-The command prints a URL such as `http://127.0.0.1:4317/#token=...` and keeps running until you press `Ctrl+C`. The dashboard is local only and uses a session token for API requests.
-
-To serve the existing demo store without reseeding:
+It prints a link like `http://127.0.0.1:4317/#token=...` and runs until you press Ctrl+C. To open the existing
+demo store without setting it up again:
 
 ```sh
 evd ui --store ./.envidence/demo
 ```
 
-## Reset
+## Remove it
 
-`evd demo --reset --store ./.envidence` deletes and recreates only the demo child directory. It does not remove other snapshots in the parent store.
-
-To remove the demo artifacts completely:
+`evd demo --reset` deletes and recreates only the `demo` folder. To remove it for good, delete that folder and the
+report file:
 
 ```powershell
 Remove-Item -Recurse -Force ./.envidence/demo
-Remove-Item -Force ./.envidence/demo-report.html -ErrorAction SilentlyContinue
 ```
 
-On macOS or Linux, use `rm -rf ./.envidence/demo` and remove the report file separately.
+```sh
+rm -rf ./.envidence/demo
+```

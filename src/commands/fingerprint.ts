@@ -1,12 +1,12 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { fingerprintSnapshot } from "../core/fingerprint.js";
 
 export function registerFingerprint(program: Command): void {
   program
-    .command("fingerprint")
-    .description("Print a stable fingerprint of tracked machine state")
+    .command("fingerprint", { hidden: true })
+    .description("Print a short ID for the state of this machine")
     .argument("[snapshot]", "snapshot ID, prefix, label, or latest", "latest")
     .action(async (snapshotRef: string, _options: unknown, command: Command) => {
       await withContext(command, async (context) => {

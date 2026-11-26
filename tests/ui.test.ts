@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { seedDemo, DEMO_CASE_ID } from "../src/core/demo.js";
+import { DEMO_CASE_ID, seedDemo } from "../src/core/demo.js";
 import { startUiServer, type UiServer } from "../src/server/ui.js";
 
 const roots: string[] = [];
@@ -70,10 +70,9 @@ describe("local dashboard server", () => {
     expect(bootstrap.store.home).toBe(ui.home);
     expect(bootstrap.cases.some((record) => record.id === DEMO_CASE_ID)).toBe(true);
 
-    const detailResponse = await fetch(
-      `${base}/api/cases/${encodeURIComponent(DEMO_CASE_ID)}`,
-      { headers: headers(ui) },
-    );
+    const detailResponse = await fetch(`${base}/api/cases/${encodeURIComponent(DEMO_CASE_ID)}`, {
+      headers: headers(ui),
+    });
     expect(detailResponse.status).toBe(200);
     const detail = (await detailResponse.json()) as {
       case: { id: string };
@@ -102,33 +101,31 @@ describe("local dashboard server", () => {
     });
     expect(noOrigin.status).toBe(403);
 
-    const invalidConfirmation = await fetch(`${base}/api/rollback/apply`, {
+    // The dashboard can preview a restore but never apply one. That stays in the CLI.
+    const apply = await fetch(`${base}/api/rollback/apply`, {
       method: "POST",
       headers: {
         ...headers(ui),
         "Content-Type": "application/json",
         Origin: base,
       },
-      body: JSON.stringify({ planId: "RB-X", confirmation: "nope" }),
+      body: JSON.stringify({ planId: "RB-X", confirmation: "rollback" }),
     });
-    expect(invalidConfirmation.status).toBe(400);
+    expect(apply.status).toBe(404);
   });
 
   it("builds a read-only rollback plan and a redacted report", async () => {
     const { ui } = await start();
     const base = `http://127.0.0.1:${ui.port}`;
 
-    const planResponse = await fetch(
-      `${base}/api/rollback/plan?case=${encodeURIComponent(DEMO_CASE_ID)}`,
-      { headers: headers(ui) },
-    );
+    const planResponse = await fetch(`${base}/api/rollback/plan?case=${encodeURIComponent(DEMO_CASE_ID)}`, {
+      headers: headers(ui),
+    });
     expect(planResponse.status).toBe(200);
     const plan = (await planResponse.json()) as {
       plan: { actions: Array<{ title: string }>; manual: string[] };
     };
-    expect(plan.plan.actions.map((action) => action.title)).toContain(
-      "Install npm package typescript@5.9.2",
-    );
+    expect(plan.plan.actions.map((action) => action.title)).toContain("Install npm package typescript@5.9.2");
 
     const reportResponse = await fetch(
       `${base}/api/report?case=${encodeURIComponent(DEMO_CASE_ID)}&redact=standard`,

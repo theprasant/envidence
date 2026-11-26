@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import {
   confirmWithWord,
   printApplyResult,
@@ -8,12 +8,8 @@ import {
   writeScriptIfRequested,
 } from "../cli/rollback.js";
 import { RealEnvironmentAdapter } from "../core/adapters.js";
-import {
-  applyRollbackPlan,
-  buildRollbackPlan,
-  parseOnly,
-  preflightPlan,
-} from "../core/rollback.js";
+import { isDemoStore } from "../core/demo.js";
+import { applyRollbackPlan, buildRollbackPlan, parseOnly, preflightPlan } from "../core/rollback.js";
 import type { RollbackRecord } from "../core/types.js";
 
 type RollbackOptions = {
@@ -31,18 +27,19 @@ type RollbackOptions = {
 
 export function registerRollback(program: Command): void {
   program
-    .command("rollback")
-    .description("Plan or apply a reversal of machine changes")
-    .option("--case <id>", "restore the reference snapshot for a case")
-    .option("--run <id>", "restore the reference snapshot for a run")
-    .option("--to <snapshot>", "restore a specific snapshot")
-    .option("--change <signature>", "restore one change signature")
-    .option("--only <categories>", "comma-separated categories to restore")
-    .option("--dry-run", "print the plan without changing anything (default)")
-    .option("--apply", "apply the plan")
+    .command("restore")
+    .alias("rollback")
+    .description("Plan how to put the machine back (only a plan unless you pass --apply)")
+    .option("--case <id>", "go back to what the machine was like before this failure")
+    .option("--run <id>", "go back to the reference of this run")
+    .option("--to <snapshot>", "go back to a specific snapshot")
+    .option("--change <signature>", "undo one change only (its signature from --json output)")
+    .option("--only <categories>", "only these categories, comma separated (path,env,packages,...)")
+    .option("--dry-run", "print the plan and change nothing (the default)")
+    .option("--apply", "do the steps that only touch your own user settings")
     .option("--yes", "skip the interactive confirmation")
-    .option("--script <file>", "write a PowerShell/POSIX script for the plan")
-    .option("--fail-fast", "stop applying after the first failed action")
+    .option("--script <file>", "write every step to a script for you to review (.ps1 or .sh)")
+    .option("--fail-fast", "stop at the first step that fails")
     .action(async (options: RollbackOptions, command: Command) => {
       if (options.dryRun && options.apply) {
         throw new Error("Use either --dry-run or --apply, not both.");
@@ -67,14 +64,19 @@ export function registerRollback(program: Command): void {
           return;
         }
 
+        if (isDemoStore(context.home)) {
+          throw new Error(
+            "This is the demo store. Its plan describes made-up data, so it cannot be applied here.",
+          );
+        }
         if (context.json && !options.yes) {
           throw new Error("--json with --apply requires --yes so the prompt cannot corrupt JSON output.");
         }
         if (!context.json) {
           printRollbackPlan(context, plan, { dryRun: false });
         }
-        await confirmWithWord("rollback", options.yes, "apply this rollback");
-        const safety = await takeSafetySnapshot(context, `Before rollback ${plan.id}`);
+        await confirmWithWord("restore", options.yes, "apply these steps");
+        const safety = await takeSafetySnapshot(context, `Before restore ${plan.id}`);
 
         const record: RollbackRecord = {
           id: plan.id,
@@ -89,7 +91,7 @@ export function registerRollback(program: Command): void {
 
         const adapter = new RealEnvironmentAdapter(context.store);
         const preflightSpinner = context.logger.spinner("Checking rollback preconditions");
-        let conflicts;
+        let conflicts: Awaited<ReturnType<typeof preflightPlan>>;
         try {
           conflicts = await preflightPlan(plan, adapter);
           if (conflicts.length === 0) preflightSpinner.succeed("Preconditions match");
@@ -116,9 +118,7 @@ export function registerRollback(program: Command): void {
             printJson({ plan, script: scriptPath, conflicts, record });
           } else {
             context.logger.header(`Preconditions changed · ${plan.id}`);
-            context.logger.raw(
-              "The machine no longer matches the recorded state. No actions were applied.",
-            );
+            context.logger.raw("The machine no longer matches the recorded state. No actions were applied.");
             for (const conflict of conflicts) {
               context.logger.raw(`  ${context.logger.coral("✗")} ${conflict.message}`);
             }
@@ -145,7 +145,7 @@ export function registerRollback(program: Command): void {
           failedActions: result.log.filter((entry) => entry.status === "failed").length,
         });
         applySpinner.succeed(
-          result.status === "applied" ? "Rollback applied" : "Rollback completed with failures",
+          result.status === "applied" ? "Restore applied" : "Restore finished with failures",
         );
 
         if (context.json) {

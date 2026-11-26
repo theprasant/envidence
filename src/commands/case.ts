@@ -1,8 +1,8 @@
-import type { Command } from "commander";
 import Table from "cli-table3";
+import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
 import type { CliContext } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { printChanges, printFindings } from "../cli/format.js";
 import { explainRun } from "../core/run.js";
 import type { CaseRecord } from "../core/types.js";
@@ -19,8 +19,8 @@ type CaseCloseOptions = {
 
 export function registerCase(program: Command): void {
   const caseCommand = program
-    .command("case")
-    .description("List, inspect, or close investigation cases");
+    .command("case", { hidden: true })
+    .description("Older commands for failures. Use evd log --cases and evd show");
 
   caseCommand
     .command("list")
@@ -43,7 +43,7 @@ export function registerCase(program: Command): void {
 
   caseCommand
     .command("show")
-    .description("Show a case, its hypotheses, and the recorded changes")
+    .description("Show a failure, its leads and what changed")
     .argument("<case>", "case ID or prefix")
     .action(async (caseRef: string, _options: unknown, command: Command) => {
       await withContext(command, async (context) => {
@@ -55,10 +55,7 @@ export function registerCase(program: Command): void {
               includeVolatile: false,
             })
           : null;
-        const findings =
-          caseRecord.findings.length > 0
-            ? caseRecord.findings
-            : (explanation?.findings ?? []);
+        const findings = caseRecord.findings.length > 0 ? caseRecord.findings : (explanation?.findings ?? []);
         if (context.json) {
           printJson({
             case: caseRecord,
@@ -89,9 +86,7 @@ export function registerCase(program: Command): void {
           printFindings(context, findings, { limit: 8 });
         } else {
           context.logger.blank();
-          context.logger.info(
-            "No non-volatile machine changes were observed during this run.",
-          );
+          context.logger.info("No non-volatile machine changes were observed during this run.");
         }
         if (explanation && explanation.changes.length > 0) {
           context.logger.header("Observed changes");
@@ -118,16 +113,16 @@ export function registerCase(program: Command): void {
         }
         context.logger.blank();
         context.logger.raw(
-          `  ${pc.dim("Report")} ${context.logger.cyan(`evd report --case ${caseRecord.id}`)} · ${pc.dim("Rollback")} ${context.logger.cyan(`evd rollback --case ${caseRecord.id} --dry-run`)}`,
+          `  ${pc.dim("Report")} ${context.logger.cyan(`evd report --case ${caseRecord.id}`)} · ${pc.dim("Restore")} ${context.logger.cyan(`evd restore --case ${caseRecord.id}`)}`,
         );
       });
     });
 
   caseCommand
     .command("close")
-    .description("Close a case with an optional summary")
+    .description("Mark a failure as dealt with")
     .argument("<case>", "case ID or prefix")
-    .option("--summary <text>", "resolution summary")
+    .option("--summary <text>", "what fixed it")
     .action(async (caseRef: string, options: CaseCloseOptions, command: Command) => {
       await withContext(command, async (context) => {
         const caseRecord = requireCase(context, caseRef);
@@ -141,9 +136,7 @@ export function registerCase(program: Command): void {
           printJson({ case: updated });
           return;
         }
-        context.logger.success(
-          `Closed ${caseRecord.id}${options.summary ? `: ${options.summary}` : ""}`,
-        );
+        context.logger.success(`Closed ${caseRecord.id}${options.summary ? `: ${options.summary}` : ""}`);
       });
     });
 }
@@ -163,7 +156,7 @@ function printCaseHeader(context: CliContext, caseRecord: CaseRecord): void {
 
 function printCaseTable(context: CliContext, cases: CaseRecord[]): void {
   if (cases.length === 0) {
-    context.logger.info("No cases yet. A failing `evd watch` opens one.");
+    context.logger.info("No failures recorded yet. A failing `evd run` records one.");
     return;
   }
   const table = new Table({

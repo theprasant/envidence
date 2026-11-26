@@ -31,6 +31,11 @@ const SUCCESS_RUN_AT = Date.parse("2026-10-22T09:01:00.000Z");
 const FAILED_RUN_AT = Date.parse("2026-10-23T04:30:05.000Z");
 const DEMO_MARKER = "demo.json";
 
+/** True for a store made by evd demo. Its data is made up, so nothing from it may be applied to the machine. */
+export function isDemoStore(home: string): boolean {
+  return existsSync(path.join(home, DEMO_MARKER));
+}
+
 export type DemoSeed = {
   home: string;
   caseRecord: CaseRecord;
@@ -93,7 +98,7 @@ export function seedDemo(home: string, options: { reset?: boolean } = {}): DemoS
 }
 
 function seedStore(store: Store): void {
-  const good = fixtureSnapshot("good", DEMO_GOOD_SNAPSHOT, GOOD_AT, "Last known good");
+  const good = fixtureSnapshot("good", DEMO_GOOD_SNAPSHOT, GOOD_AT, "npm test passing");
   const bad = fixtureSnapshot("bad", DEMO_PRE_SNAPSHOT, BAD_AT, "Before npm test");
   const post = fixtureSnapshot("bad", DEMO_POST_SNAPSHOT, BAD_POST_AT, "After npm test");
   post.time = { ...post.time, utc: new Date(BAD_POST_AT).toISOString() };
@@ -101,7 +106,7 @@ function seedStore(store: Store): void {
   store.saveSnapshot(good, { durationMs: 1810 });
   store.saveSnapshot(bad, { durationMs: 1930 });
   store.saveSnapshot(post, { durationMs: 1740 });
-  store.setBaseline(good.id, "Last known good", GOOD_AT);
+  store.setBaseline(good.id, "npm test passing", GOOD_AT);
 
   const success: RunRecord = {
     id: "RUN-11A00001",
@@ -156,8 +161,8 @@ function seedStore(store: Store): void {
     referenceSnapshot: good.id,
     findings: explanation.findings,
     summary: explanation.findings[0]
-      ? `Top suspect: ${explanation.findings[0].title}. The change happened before the failing test run; the evidence is shown as a pre-existing difference from the last successful run.`
-      : "No machine changes were observed between the last successful run and this failure.",
+      ? `Strongest lead: ${explanation.findings[0].title}. It changed after the last passing run and before this one started.`
+      : "Nothing on the machine changed between the last passing run and this failure.",
     rollbackId: null,
   };
   store.saveCase(caseRecord);
@@ -170,14 +175,8 @@ function seedStore(store: Store): void {
   });
 }
 
-function fixtureSnapshot(
-  state: "good" | "bad",
-  id: string,
-  at: number,
-  label: string,
-): Snapshot {
+function fixtureSnapshot(state: "good" | "bad", id: string, at: number, label: string): Snapshot {
   const good = state === "good";
-  const root = demoRoot();
   const typescript = good ? "5.9.2" : "6.0.0-dev";
   const userPath = good
     ? [
@@ -199,7 +198,16 @@ function fixtureSnapshot(
     git: tool("git", demoPath("Program Files", "Git", "cmd", isWindows ? "git.exe" : "git"), "2.51.1"),
     code: tool(
       "code",
-      demoPath("Users", "demo", "AppData", "Local", "Programs", "Microsoft VS Code", "bin", isWindows ? "code.cmd" : "code"),
+      demoPath(
+        "Users",
+        "demo",
+        "AppData",
+        "Local",
+        "Programs",
+        "Microsoft VS Code",
+        "bin",
+        isWindows ? "code.cmd" : "code",
+      ),
       "1.105.0",
     ),
   };
@@ -376,8 +384,12 @@ function demoProject(): ProjectContext {
     id: "PRJ-7A3F19C2",
     root: demoRoot(),
     kind: "node",
-    manifests: [{ path: "package.json", hash: "A9F2D5C8B1E4A7D0C3F6B9E2A5D8C1F4B7E0A3D6C9F2B5E8A1D4C7F0B3E6A9D2" }],
-    lockfiles: [{ path: "package-lock.json", hash: "C4E7A0D3B6F9C2E5A8D1B4F7C0E3A6D9B2F5C8E1A4D7B0F3C6E9A2D5B8F1C4E7" }],
+    manifests: [
+      { path: "package.json", hash: "A9F2D5C8B1E4A7D0C3F6B9E2A5D8C1F4B7E0A3D6C9F2B5E8A1D4C7F0B3E6A9D2" },
+    ],
+    lockfiles: [
+      { path: "package-lock.json", hash: "C4E7A0D3B6F9C2E5A8D1B4F7C0E3A6D9B2F5C8E1A4D7B0F3C6E9A2D5B8F1C4E7" },
+    ],
     git: {
       branch: "main",
       commit: "7c1e9a4b2d8f6035a7c9e1b3d5f7081a2c4e6b8d",
@@ -398,7 +410,9 @@ function demoProject(): ProjectContext {
     ports: [3000, 5173],
     services: ["postgresql-x64-16"],
     dockerServices: [{ name: "db", image: "postgres:16", ports: [5432] }],
-    configFiles: [{ path: ".env.example", hash: "D4F7A0C3B6E9D2F5A8C1B4E7D0F3A6C9B2E5D8F1A4C7B0E3D6F9A2C5B8E1D4F7" }],
+    configFiles: [
+      { path: ".env.example", hash: "D4F7A0C3B6E9D2F5A8C1B4E7D0F3A6C9B2E5D8F1A4C7B0E3D6F9A2C5B8E1D4F7" },
+    ],
   };
 }
 

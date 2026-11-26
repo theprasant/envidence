@@ -1,5 +1,5 @@
-import { spawn as nodeSpawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
 import spawn from "cross-spawn";
 import { isWindows } from "./util.js";
 

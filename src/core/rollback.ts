@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import type {
   EnvironmentAdapter,
   EnvScope,
@@ -16,7 +18,6 @@ import type {
   Config,
   JsonObject,
   JsonValue,
-  PackageInfo,
   RollbackAction,
   RollbackActionType,
   RollbackPlan,
@@ -38,6 +39,8 @@ export type RollbackPlanOptions = {
 
 export type ApplyOptions = {
   failFast?: boolean;
+  /** Folder that counts as "your files" for config restores. Defaults to the home folder. */
+  home?: string;
   onProgress?: (message: string) => void;
 };
 
@@ -63,12 +66,7 @@ type PlanSource = {
   current: Snapshot;
 };
 
-const SUPPORTED_PACKAGE_MANAGERS = new Set<RollbackPackageManager>([
-  "npm",
-  "pip",
-  "cargo",
-  "vscode",
-]);
+const SUPPORTED_PACKAGE_MANAGERS = new Set<RollbackPackageManager>(["npm", "pip", "cargo", "vscode"]);
 
 const ACTION_ORDER: Partial<Record<RollbackActionType, number>> = {
   "config.restore": 0,
@@ -95,11 +93,7 @@ const ACTION_ORDER: Partial<Record<RollbackActionType, number>> = {
  * Build a reviewable plan from a case, a run, a target snapshot, or one change.
  * Building a plan is read-only; nothing is applied until applyRollbackPlan().
  */
-export function buildRollbackPlan(
-  store: Store,
-  config: Config,
-  options: RollbackPlanOptions,
-): RollbackPlan {
+export function buildRollbackPlan(store: Store, config: Config, options: RollbackPlanOptions): RollbackPlan {
   const source = resolveSource(store, options);
   const changes = selectChanges(source, store, config, options);
   const drafts: DraftAction[] = [];
@@ -201,7 +195,9 @@ function resolveSource(store: Store, options: RollbackPlanOptions): PlanSource {
   if (!caseRecord && !run && options.changeSignature) {
     const ownerCase = store
       .listCases(200)
-      .find((candidate) => candidate.findings.some((finding) => finding.signature === options.changeSignature));
+      .find((candidate) =>
+        candidate.findings.some((finding) => finding.signature === options.changeSignature),
+      );
     if (ownerCase) {
       caseRecord = ownerCase;
       run = store.getRun(ownerCase.runId);
@@ -223,11 +219,7 @@ function resolveSource(store: Store, options: RollbackPlanOptions): PlanSource {
   }
 
   const targetRef =
-    options.toRef ??
-    caseRecord?.referenceSnapshot ??
-    run?.referenceSnapshot ??
-    run?.preSnapshot ??
-    null;
+    options.toRef ?? caseRecord?.referenceSnapshot ?? run?.referenceSnapshot ?? run?.preSnapshot ?? null;
   if (!targetRef) throw new Error("Could not determine the target snapshot for this rollback.");
   const currentRef = run?.postSnapshot ?? store.latestSnapshotId();
   if (!currentRef) throw new Error("No current snapshot is available for this rollback.");
@@ -290,9 +282,7 @@ function generateConfigActions(
     const fromMissing = !current || current.missing;
     if (toMissing && fromMissing) continue;
     if (!toMissing && (!target?.blob || target.restorable === false || target.redacted)) {
-      addManual(
-        `Restore config ${configPath} manually. Envidence did not keep restorable content for it.`,
-      );
+      addManual(`Restore config ${configPath} manually. Envidence did not keep restorable content for it.`);
       continue;
     }
     if (toMissing && (!current?.blob || current.restorable === false || current.redacted)) {
@@ -309,9 +299,7 @@ function generateConfigActions(
         ? `Restore the missing state of ${configPath}.`
         : `Restore the captured content of ${configPath} to its target hash.`,
       category: "configs",
-      reversible: toMissing
-        ? Boolean(current?.blob) && current?.restorable !== false
-        : Boolean(target?.blob),
+      reversible: toMissing ? Boolean(current?.blob) && current?.restorable !== false : Boolean(target?.blob),
       requiresAdmin: scope === "machine",
       signature: change.signature,
       payload: {
@@ -353,8 +341,9 @@ function generateEnvActions(
       );
       continue;
     }
-    const from = current?.value ?? null;
-    const to = target?.value ?? null;
+    // Windows treats an empty variable as not set, so plan it that way too.
+    const from = current?.value || null;
+    const to = target?.value || null;
     if (from === to) continue;
 
     if (to === null) {
@@ -449,12 +438,8 @@ function generatePackageAction(
     return;
   }
   const packageManager = manager as RollbackPackageManager;
-  const target = source.target.packages.find(
-    (pkg) => pkg.manager === packageManager && pkg.name === name,
-  );
-  const current = source.current.packages.find(
-    (pkg) => pkg.manager === packageManager && pkg.name === name,
-  );
+  const target = source.target.packages.find((pkg) => pkg.manager === packageManager && pkg.name === name);
+  const current = source.current.packages.find((pkg) => pkg.manager === packageManager && pkg.name === name);
   if (target?.version === current?.version) return;
   if (!target && !current) return;
 
@@ -533,12 +518,8 @@ function generateStartupAction(
   const scope = change.path.slice(0, firstDot) as StartupScope;
   const name = change.path.slice(firstDot + 1);
   if (!name) return;
-  const target = source.target.startup.find(
-    (item) => item.scope === scope && item.name === name,
-  );
-  const current = source.current.startup.find(
-    (item) => item.scope === scope && item.name === name,
-  );
+  const target = source.target.startup.find((item) => item.scope === scope && item.name === name);
+  const current = source.current.startup.find((item) => item.scope === scope && item.name === name);
   if (scope === "startup-folder") {
     addManual(`Restore startup-folder item ${name} manually.`);
     return;
@@ -642,9 +623,7 @@ function generateManualNotes(
   warnings: string[],
   addManual: (message: string) => void,
 ): void {
-  const tools = changes.filter(
-    (change) => change.category === "tools" || change.category === "runtimes",
-  );
+  const tools = changes.filter((change) => change.category === "tools" || change.category === "runtimes");
   for (const change of tools) {
     const name = change.path.split(".")[0] ?? change.path;
     const target = source.target.tools[name];
@@ -670,9 +649,7 @@ function generateManualNotes(
     );
   }
   if (changes.some((change) => change.category === "shell")) {
-    addManual(
-      "Restore PowerShell profile or execution-policy changes manually with a copy you trust.",
-    );
+    addManual("Restore PowerShell profile or execution-policy changes manually with a copy you trust.");
   }
   if (changes.some((change) => change.category === "listeners")) {
     addManual(
@@ -744,8 +721,8 @@ async function checkPrecondition(
       const scope = payloadScope(payload.scope);
       const name = payloadString(payload.name);
       if (!scope || !name) return null;
-      const expected = payloadValue(payload.from);
-      const actual = await adapter.getEnv(name, scope);
+      const expected = emptyAsUnset(payloadValue(payload.from));
+      const actual = emptyAsUnset(await adapter.getEnv(name, scope));
       return valuesDiffer(expected, actual)
         ? { expected: displayValue(expected), actual: displayValue(actual) }
         : null;
@@ -829,6 +806,46 @@ async function checkPrecondition(
   }
 }
 
+/**
+ * Envidence only changes things that belong to the current user and that it can put
+ * back exactly: user env vars, the user PATH, global npm packages, VS Code extensions
+ * and config files inside your home folder. Services, scheduled tasks, startup
+ * entries, machine-wide settings and other package managers go into the script for
+ * you to review and run yourself. This check runs on every apply, including undo.
+ */
+export function canApplyAutomatically(
+  action: RollbackAction,
+  home: string = os.homedir(),
+): { ok: boolean; reason?: string } {
+  if (action.type === "manual") return { ok: false, reason: "manual step" };
+  if (action.requiresAdmin) return { ok: false, reason: "needs administrator rights" };
+  const scope = typeof action.payload.scope === "string" ? action.payload.scope : "user";
+  switch (action.type) {
+    case "env.set":
+    case "env.unset":
+    case "path.set":
+      return scope === "user" ? { ok: true } : { ok: false, reason: "machine-wide setting" };
+    case "npm.install":
+    case "npm.uninstall":
+    case "vscode.install":
+    case "vscode.uninstall":
+      return { ok: true };
+    case "config.restore": {
+      const file = typeof action.payload.path === "string" ? action.payload.path : "";
+      const inside =
+        file &&
+        path
+          .resolve(file)
+          .toLowerCase()
+          .startsWith(path.resolve(home).toLowerCase() + path.sep);
+      if (scope !== "user" || !inside) return { ok: false, reason: "file outside your home folder" };
+      return { ok: true };
+    }
+    default:
+      return { ok: false, reason: "system change; review and run it from the script" };
+  }
+}
+
 export async function applyRollbackPlan(
   plan: RollbackPlan,
   adapter: EnvironmentAdapter,
@@ -843,6 +860,17 @@ export async function applyRollbackPlan(
         status: "skipped",
         message: action.title,
         at: Date.now(),
+      });
+      continue;
+    }
+    const allowed = canApplyAutomatically(action, options.home);
+    if (!allowed.ok) {
+      log.push({
+        actionId: action.id,
+        status: "skipped",
+        message: `Not applied (${allowed.reason}): ${action.title}. It is in the script from --script.`,
+        at: Date.now(),
+        command: actionCommand(action),
       });
       continue;
     }
@@ -886,10 +914,7 @@ export async function applyRollbackPlan(
   return { status: failed ? "failed" : "applied", log };
 }
 
-async function executeAction(
-  adapter: EnvironmentAdapter,
-  action: RollbackAction,
-): Promise<string> {
+async function executeAction(adapter: EnvironmentAdapter, action: RollbackAction): Promise<string> {
   const payload = action.payload;
   switch (action.type) {
     case "env.set": {
@@ -985,11 +1010,8 @@ export function invertRollbackPlan(
   options: { id?: string; createdAt?: number } = {},
 ): RollbackPlan {
   const drafts: DraftAction[] = [];
-  const manual: string[] = ["Undo does not reverse manual steps recorded in the original plan."];
-  const warnings = [
-    ...plan.warnings,
-    `Inverse of rollback ${plan.id}. Preconditions are checked before apply.`,
-  ];
+  const manual: string[] = [];
+  const warnings = [`Reverses restore ${plan.id}. Each value is checked again before it is changed.`];
   for (const action of [...plan.actions].reverse()) {
     const inverse = invertAction(action);
     if (inverse) {
@@ -999,7 +1021,7 @@ export function invertRollbackPlan(
     }
   }
   for (const message of plan.manual) {
-    manual.push(`Manual step from original plan (not reversed): ${message}`);
+    manual.push(`Not reversed, it was a step to do by hand: ${message}`);
   }
   const actions = drafts.map((draft, index) => ({
     ...draft,
@@ -1014,8 +1036,14 @@ export function invertRollbackPlan(
     currentSnapshot: plan.targetSnapshot,
     actions,
     manual: manual.slice(0, 50),
-    warnings: [...new Set(warnings)],
+    warnings,
+    undoOf: plan.id,
   };
+}
+
+/** True for the record of an evd undo. 1.0 did not set undoOf, but wrote this warning. */
+export function isUndoPlan(plan: RollbackPlan): boolean {
+  return Boolean(plan.undoOf) || plan.warnings.some((warning) => warning.startsWith("Inverse of rollback "));
 }
 
 function invertAction(action: RollbackAction): DraftAction | null {
@@ -1217,15 +1245,17 @@ export function generateRollbackScript(
 ): string {
   const lines: string[] = [];
   const comment = (line: string): void => {
-    lines.push(platform === "powershell" ? `# ${line}` : `# ${line}`);
+    lines.push(`# ${line}`);
   };
-  comment("Envidence remediation plan");
+  comment("Envidence restore script");
   comment(`Plan: ${plan.id}`);
   if (plan.caseId) comment(`Case: ${plan.caseId}`);
   if (plan.runId) comment(`Run: ${plan.runId}`);
   comment(`Generated: ${new Date(plan.createdAt).toISOString()}`);
-  comment("Review before running. `evd rollback --apply` takes a safety snapshot first.");
-  if (plan.targetSnapshot) comment(`Target snapshot: ${plan.targetSnapshot}`);
+  comment(
+    "Read each step before you run it. Running this file does not save a snapshot first, so run evd save before you do.",
+  );
+  if (plan.targetSnapshot) comment(`Back to snapshot: ${plan.targetSnapshot}`);
   if (plan.currentSnapshot) comment(`Current snapshot: ${plan.currentSnapshot}`);
   for (const warning of plan.warnings) comment(`WARNING: ${warning}`);
   lines.push("");
@@ -1245,18 +1275,14 @@ export function generateRollbackScript(
 
   if (plan.manual.length > 0) {
     comment("Manual steps");
-    plan.manual.forEach((step, index) => comment(`${index + 1}. ${step}`));
+    for (const [index, step] of plan.manual.entries()) comment(`${index + 1}. ${step}`);
     lines.push("");
   }
   comment("End of plan.");
   return `${lines.join(platform === "powershell" ? "\r\n" : "\n")}\n`;
 }
 
-function scriptForAction(
-  action: RollbackAction,
-  store: Store,
-  platform: "powershell" | "bash",
-): string[] {
+function scriptForAction(action: RollbackAction, store: Store, platform: "powershell" | "bash"): string[] {
   const payload = action.payload;
   const ps = platform === "powershell";
   switch (action.type) {
@@ -1272,7 +1298,7 @@ function scriptForAction(
     case "env.unset":
       return ps
         ? [
-            `[Environment]::SetEnvironmentVariable('${psQuote(payloadString(payload.name) ?? "")}', $null, '${scopeLabel(payload.scope)}')`,
+            `[Environment]::SetEnvironmentVariable('${psQuote(payloadString(payload.name) ?? "")}', [NullString]::Value, '${scopeLabel(payload.scope)}')`,
           ]
         : [`# Unset ${payloadString(payload.name) ?? ""} in your shell profile.`];
     case "path.set": {
@@ -1310,9 +1336,7 @@ function scriptForAction(
       }
       const base64 = store.getBlob(blob).toString("base64");
       return ps
-        ? [
-            `[IO.File]::WriteAllBytes('${psQuote(filePath)}', [Convert]::FromBase64String('${base64}'))`,
-          ]
+        ? [`[IO.File]::WriteAllBytes('${psQuote(filePath)}', [Convert]::FromBase64String('${base64}'))`]
         : [
             `mkdir -p -- '${bashQuote(pathDirName(filePath))}'`,
             `printf '%s' '${base64}' | base64 -d > '${bashQuote(filePath)}'`,
@@ -1324,7 +1348,8 @@ function scriptForAction(
       if (!ps) return [`# Restore service ${name} with your service manager.`];
       const mode = startModeLabel(to?.startMode);
       const state = String(to?.state ?? "");
-      const status = state.toLowerCase() === "running" ? "Running" : state.toLowerCase() === "stopped" ? "Stopped" : "";
+      const status =
+        state.toLowerCase() === "running" ? "Running" : state.toLowerCase() === "stopped" ? "Stopped" : "";
       return [
         `Set-Service -Name '${psQuote(name)}' -StartupType ${mode}`,
         ...(status ? [`Set-Service -Name '${psQuote(name)}' -Status ${status}`] : []),
@@ -1352,7 +1377,10 @@ function scriptForAction(
     case "task.disable": {
       const taskPath = payloadString(payload.path) ?? "";
       const name = payloadString(payload.name) ?? "";
-      if (!ps) return [`# ${action.type === "task.enable" ? "Enable" : "Disable"} task ${name} with your scheduler.`];
+      if (!ps)
+        return [
+          `# ${action.type === "task.enable" ? "Enable" : "Disable"} task ${name} with your scheduler.`,
+        ];
       return [
         `${action.type === "task.enable" ? "Enable" : "Disable"}-ScheduledTask -TaskPath '${psQuote(taskPath)}' -TaskName '${psQuote(name)}'`,
       ];
@@ -1370,26 +1398,27 @@ function packageCommand(
   payload: JsonObject,
   ps: boolean,
 ): string {
+  const q = (value: string) => (ps ? `'${psQuote(value)}'` : shQuote(value));
   const name = payloadString(payload.name) ?? "";
   const version = payloadString(payload.to) ?? payloadString(payload.version);
   if (manager === "npm") {
     return operation === "install"
-      ? `npm install -g '${psQuote(`${name}${version ? `@${version}` : ""}`)}'`
-      : `npm uninstall -g '${psQuote(name)}'`;
+      ? `npm install -g ${q(`${name}${version ? `@${version}` : ""}`)}`
+      : `npm uninstall -g ${q(name)}`;
   }
   if (manager === "pip") {
     return operation === "install"
-      ? `python -m pip install '${psQuote(`${name}${version ? `==${version}` : ""}`)}'`
-      : `python -m pip uninstall -y '${psQuote(name)}'`;
+      ? `python -m pip install ${q(`${name}${version ? `==${version}` : ""}`)}`
+      : `python -m pip uninstall -y ${q(name)}`;
   }
   if (manager === "cargo") {
     return operation === "install"
-      ? `cargo install '${psQuote(name)}'${version ? ` --version '${psQuote(version)}'` : ""}`
-      : `cargo uninstall '${psQuote(name)}'`;
+      ? `cargo install ${q(name)}${version ? ` --version ${q(version)}` : ""}`
+      : `cargo uninstall ${q(name)}`;
   }
   return operation === "install"
-    ? `code --install-extension '${psQuote(`${name}${version ? `@${version}` : ""}`)}'`
-    : `code --uninstall-extension '${psQuote(name)}'`;
+    ? `code --install-extension ${q(`${name}${version ? `@${version}` : ""}`)}`
+    : `code --uninstall-extension ${q(name)}`;
 }
 
 export function actionCommand(action: RollbackAction): string {
@@ -1503,6 +1532,10 @@ function payloadValue(value: JsonValue | undefined): JsonValue {
   return value === undefined ? null : value;
 }
 
+function emptyAsUnset(value: JsonValue): JsonValue {
+  return value === "" ? null : value;
+}
+
 function valuesDiffer(expected: JsonValue, actual: JsonValue): boolean {
   return stableStringify(expected) !== stableStringify(actual);
 }
@@ -1518,10 +1551,7 @@ function pathsEqual(a: string[], b: string[]): boolean {
   return a.every((entry, index) => pathKey(entry) === pathKey(b[index] ?? ""));
 }
 
-function serviceEqual(
-  expected: JsonObject | null,
-  actual: ServiceState | null,
-): boolean {
+function serviceEqual(expected: JsonObject | null, actual: ServiceState | null): boolean {
   if (!expected && !actual) return true;
   if (!expected || !actual) return false;
   return (
@@ -1530,15 +1560,10 @@ function serviceEqual(
   );
 }
 
-function startupEqual(
-  expected: JsonObject | null,
-  actual: StartupState | null,
-): boolean {
+function startupEqual(expected: JsonObject | null, actual: StartupState | null): boolean {
   if (!expected && !actual) return true;
   if (!expected || !actual) return false;
-  return (
-    expected.command === actual.command && Boolean(expected.enabled) === actual.enabled
-  );
+  return expected.command === actual.command && Boolean(expected.enabled) === actual.enabled;
 }
 
 function taskEqual(expected: JsonObject | null, actual: TaskState | null): boolean {
@@ -1564,6 +1589,10 @@ function startupKey(scope: string): string {
   return scope === "machine"
     ? "HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
     : "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+}
+
+function shQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
 function psQuote(value: string): string {

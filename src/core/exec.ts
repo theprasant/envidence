@@ -1,5 +1,5 @@
-import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
 import spawn from "cross-spawn";
 import { isWindows, normalizeVersion } from "./util.js";
 
@@ -172,15 +172,11 @@ $WarningPreference = 'SilentlyContinue'
 
 export function runPowerShell(script: string, options: ExecOptions = {}): Promise<ExecResult> {
   const ps = getPowerShellPath();
-  return runProcess(
-    ps,
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
-    {
-      ...options,
-      input: `${PS_PREAMBLE}\n${script}\n`,
-      timeoutMs: options.timeoutMs ?? 20_000,
-    },
-  );
+  return runProcess(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"], {
+    ...options,
+    input: `${PS_PREAMBLE}\n${script}\n`,
+    timeoutMs: options.timeoutMs ?? 20_000,
+  });
 }
 
 export async function runJsonPowerShell<T>(script: string, options: ExecOptions = {}): Promise<T> {
@@ -194,11 +190,7 @@ export async function runJsonPowerShell<T>(script: string, options: ExecOptions 
   const firstBrace = stdout.indexOf("{");
   const firstBracket = stdout.indexOf("[");
   const start =
-    firstBrace === -1
-      ? firstBracket
-      : firstBracket === -1
-        ? firstBrace
-        : Math.min(firstBrace, firstBracket);
+    firstBrace === -1 ? firstBracket : firstBracket === -1 ? firstBrace : Math.min(firstBrace, firstBracket);
   const candidate = start > 0 ? stdout.slice(start) : stdout;
   try {
     return JSON.parse(candidate) as T;
@@ -256,11 +248,7 @@ export async function commandExists(command: string): Promise<boolean> {
   return (paths[command] ?? []).length > 0;
 }
 
-export async function runGit(
-  args: string[],
-  cwd: string,
-  timeoutMs = 5000,
-): Promise<ExecResult> {
+export async function runGit(args: string[], cwd: string, timeoutMs = 5000): Promise<ExecResult> {
   return runProcess("git", args, { cwd, timeoutMs });
 }
 

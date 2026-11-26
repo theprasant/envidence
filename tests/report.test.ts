@@ -74,7 +74,7 @@ describe("HTML case report", () => {
       expect(html).toContain("<!doctype html>");
       expect(html).toContain("Generated locally. No data left this machine.");
       expect(html).not.toContain("<script src=");
-      expect(html).not.toContain("http://");
+      expect(html).not.toMatch(/(src|href)=["']https?:/);
       expect(html).toContain("envidence-data");
     } finally {
       store.close();

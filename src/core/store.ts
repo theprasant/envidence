@@ -1,7 +1,16 @@
-import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
-import { gzipSync, gunzipSync } from "node:zlib";
+import { DatabaseSync } from "node:sqlite";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type {
   BaselineRecord,
   CaseRecord,
@@ -42,8 +51,10 @@ export class Store {
     this.home = path.resolve(home);
     this.dbPath = path.join(this.home, "db.sqlite");
     this.objectsDir = path.join(this.home, "objects");
-    mkdirSync(this.objectsDir, { recursive: true });
-    mkdirSync(path.join(this.home, "logs"), { recursive: true });
+    // The store holds environment values and command output. Keep it private to the
+    // current user on POSIX. On Windows the default location is already per-user.
+    mkdirSync(this.objectsDir, { recursive: true, mode: 0o700 });
+    mkdirSync(path.join(this.home, "logs"), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(this.dbPath);
     this.migrate();
   }
@@ -327,18 +338,45 @@ export class Store {
     return true;
   }
 
+  /**
+   * Accepts an ID, an ID prefix (any case), a label, or a name:
+   * "latest" (newest snapshot), "last" (your newest save), "good" (the good tag).
+   */
   private findSnapshotRow(ref: string): DbRow | undefined {
-    if (ref === "latest" || ref === "-1") {
+    const name = ref.trim().toLowerCase();
+    if (name === "latest" || name === "-1" || name === "head") {
       return this.db.prepare("SELECT * FROM snapshots ORDER BY created_at DESC LIMIT 1").get() as
+        | DbRow
+        | undefined;
+    }
+    const back = name.match(/^(?:latest|head)~(\d+)$/);
+    if (back || name === "prev" || name === "previous") {
+      const offset = back ? Number(back[1]) : 1;
+      return this.db
+        .prepare("SELECT * FROM snapshots ORDER BY created_at DESC LIMIT 1 OFFSET ?")
+        .get(offset) as DbRow | undefined;
+    }
+    if (name === "last" || name === "saved") {
+      return this.db
+        .prepare(
+          "SELECT * FROM snapshots WHERE trigger IN ('manual', 'auto', 'baseline', 'schedule') ORDER BY created_at DESC LIMIT 1",
+        )
+        .get() as DbRow | undefined;
+    }
+    if (name === "good" || name === "baseline") {
+      const active = this.getActiveBaseline();
+      if (!active) return undefined;
+      return this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(active.snapshotId) as
         | DbRow
         | undefined;
     }
     const exact = this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(ref) as DbRow | undefined;
     if (exact) return exact;
     if (/^[A-Za-z0-9-]+$/.test(ref)) {
+      const upper = ref.toUpperCase();
       const prefix = this.db
-        .prepare("SELECT * FROM snapshots WHERE id LIKE ? ORDER BY created_at DESC LIMIT 1")
-        .get(`${ref}%`) as DbRow | undefined;
+        .prepare("SELECT * FROM snapshots WHERE id LIKE ? OR id LIKE ? ORDER BY created_at DESC LIMIT 1")
+        .get(`${upper}%`, `SNAP-${upper}%`) as DbRow | undefined;
       if (prefix) return prefix;
     }
     const label = this.db
@@ -474,6 +512,23 @@ export class Store {
     return row ? this.rowToRun(row) : null;
   }
 
+  /** Newest snapshot you saved yourself (save, init, the shell hook), taken before `before`. */
+  latestSavedSnapshotMeta(before = Date.now()): SnapshotMeta | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM snapshots
+         WHERE created_at <= ? AND trigger IN ('manual', 'auto', 'baseline', 'schedule')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(before) as DbRow | undefined;
+    return row ? this.rowToSnapshotMeta(row) : null;
+  }
+
+  /**
+   * Picks what a run is compared against. A previous passing run of the same command
+   * wins, because it is the last time this exact thing worked. Otherwise the newest of
+   * your last save and your "good" tag, so an old tag never hides a newer save.
+   */
   findReference(
     projectId: string | null,
     commandSignature: string,
@@ -489,6 +544,11 @@ export class Store {
       };
     }
     const active = this.getActiveBaseline();
+    const saved = this.latestSavedSnapshotMeta(beforeStartedAt);
+    const baselineAt = active ? (this.getSnapshotMeta(active.snapshotId)?.createdAt ?? active.createdAt) : -1;
+    if (saved && saved.createdAt > baselineAt && saved.id !== active?.snapshotId) {
+      return { snapshotId: saved.id, source: "saved", at: saved.createdAt };
+    }
     if (active) {
       return { snapshotId: active.snapshotId, source: "baseline", at: active.createdAt };
     }
@@ -607,6 +667,15 @@ export class Store {
     };
   }
 
+  getMeta(key: string): string | null {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as DbRow | undefined;
+    return row ? String(row.value) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)").run(key, value);
+  }
+
   saveCase(record: CaseRecord): void {
     this.db
       .prepare(
@@ -663,7 +732,9 @@ export class Store {
     const record = this.getCase(ref);
     if (!record) throw new Error(`Case not found: ${ref}`);
     this.db
-      .prepare("UPDATE cases SET status = 'closed', closed_at = ?, summary = COALESCE(?, summary) WHERE id = ?")
+      .prepare(
+        "UPDATE cases SET status = 'closed', closed_at = ?, summary = COALESCE(?, summary) WHERE id = ?",
+      )
       .run(Date.now(), summary ?? null, record.id);
   }
 
@@ -802,9 +873,7 @@ export class Store {
   }
 
   listEvents(limit = 100): Array<{ id: number; at: number; type: string; payload: unknown }> {
-    const rows = this.db
-      .prepare("SELECT * FROM events ORDER BY at DESC LIMIT ?")
-      .all(limit) as DbRow[];
+    const rows = this.db.prepare("SELECT * FROM events ORDER BY at DESC LIMIT ?").all(limit) as DbRow[];
     return rows.map((row) => ({
       id: Number(row.id),
       at: Number(row.at),
@@ -842,7 +911,7 @@ export class Store {
         return !protectedIds.has(id) && !keepIds.has(id) && Number(row.created_at) < cutoff;
       })
       .map((row) => this.rowToSnapshotMeta(row));
-    let bytesFreed = candidates.reduce((sum, item) => sum + item.sizeBytes, 0);
+    const bytesFreed = candidates.reduce((sum, item) => sum + item.sizeBytes, 0);
     if (!dryRun && candidates.length > 0) {
       const hashes = candidates.map((item) => item.dataHash);
       const placeholders = candidates.map(() => "?").join(",");

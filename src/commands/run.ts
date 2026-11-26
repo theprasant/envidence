@@ -1,18 +1,13 @@
 import type { Command } from "commander";
 import pc from "picocolors";
-import { withContext, printJson } from "../cli/context.js";
 import type { CliContext } from "../cli/context.js";
-import { printChanges, printFindings } from "../cli/format.js";
-import { runInteractive } from "../core/child.js";
+import { printJson, withContext } from "../cli/context.js";
+import { printExplanation } from "../cli/explain.js";
 import { invalidateToolVersionCache } from "../collectors/tools.js";
+import { runInteractive } from "../core/child.js";
+import { redactText } from "../core/redact.js";
+import { commandSignature, commandToString, explainRun, openCaseForRun, tailText } from "../core/run.js";
 import { createSnapshot } from "../core/snapshot.js";
-import {
-  commandSignature,
-  commandToString,
-  explainRun,
-  openCaseForRun,
-  tailText,
-} from "../core/run.js";
 import type { CaseRecord, RunRecord, Snapshot } from "../core/types.js";
 import { formatDuration, formatRelativeTime, runId, truncate } from "../core/util.js";
 
@@ -24,29 +19,38 @@ type WatchOptions = {
   timeout: string;
 };
 
-export function registerWatch(program: Command): void {
+export function registerRun(program: Command): void {
   program
-    .command("watch")
-    .description("Run a command between two snapshots and explain any machine changes")
+    .command("run")
+    .alias("watch")
+    .description("Run a command and record what changed on the machine around it")
     .argument("[command...]", "command and arguments; put -- before the command")
     .option("--label <text>", "label this run")
-    .option("--full", "use full snapshots before and after")
-    .option("--no-why", "record the run but skip ranked hypotheses and case opening")
-    .option("--capture-output", "keep more of the child stdout/stderr output")
-    .option("--timeout <s>", "kill the command after N seconds (0 means no timeout)", "0")
+    .option("--full", "collect everything before and after (slower)")
+    .option("--no-why", "record the run but skip the leads and do not open a case")
+    .option("--capture-output", "keep more of the command's output (up to 256 KB)")
+    .option("--timeout <s>", "stop the command after N seconds (0 means never)", "0")
+    .addHelpText(
+      "after",
+      `
+Examples:
+  evd run -- npm test
+  evd run --full -- npm run build
+  evd run --timeout 300 -- npm run e2e`,
+    )
     .allowUnknownOption(true)
     .action(async (rawArgs: string[] | undefined, options: WatchOptions, command: Command) => {
       let exitCode = 0;
       await withContext(command, async (context) => {
         const args = normalizeArgs(rawArgs ?? []);
         if (args.length === 0) {
-          throw new Error("Usage: evd watch [options] -- <command...>");
+          throw new Error("Usage: evd run [options] -- <command...>");
         }
-        const commandText = commandToString(args);
+        const commandText = redactText(commandToString(args));
         const profile = options.full ? "full" : "fast";
-        const baseLabel = truncate(options.label ?? `watch: ${commandText}`, 90);
+        const baseLabel = truncate(options.label ?? `run: ${commandText}`, 90);
 
-        const preSpinner = context.logger.spinner(`Capturing pre-command state (${profile})`);
+        const preSpinner = context.logger.spinner(`Reading the machine before the command (${profile})`);
         const preStarted = Date.now();
         let pre: Snapshot;
         try {
@@ -61,9 +65,9 @@ export function registerWatch(program: Command): void {
           });
           const preDuration = Date.now() - preStarted;
           context.store.saveSnapshot(pre, { durationMs: preDuration });
-          preSpinner.succeed(`Before ${pre.id} captured in ${formatDuration(preDuration)}`);
+          preSpinner.succeed(`Before: ${pre.id} (${formatDuration(preDuration)})`);
         } catch (error) {
-          preSpinner.fail("Pre-command snapshot failed");
+          preSpinner.fail("Could not read the machine before the command");
           throw error;
         }
 
@@ -94,6 +98,7 @@ export function registerWatch(program: Command): void {
         if (!context.json) {
           context.logger.step(`Running ${pc.bold(commandText)}`);
         }
+        const keep = options.captureOutput ? 256 * 1024 : 8 * 1024;
         const child = await runInteractive(args[0] as string, args.slice(1), {
           cwd: process.cwd(),
           env: process.env,
@@ -124,13 +129,13 @@ export function registerWatch(program: Command): void {
               : child.signal
                 ? `signal ${child.signal}`
                 : `exit ${child.code ?? "?"}`;
-          const line = `${failed ? pc.red("✗") : pc.green("✓")} Command finished in ${formatDuration(child.durationMs)} · ${detail}`;
+          const line = `${failed ? pc.red("x") : pc.green("ok")} Command finished in ${formatDuration(child.durationMs)}, ${detail}`;
           process.stdout.write(`${line}\n`);
         }
 
         if (shouldRefreshToolVersions(commandText)) invalidateToolVersionCache();
 
-        const postSpinner = context.logger.spinner(`Capturing post-command state (${profile})`);
+        const postSpinner = context.logger.spinner(`Reading the machine after the command (${profile})`);
         const postStarted = Date.now();
         let post: Snapshot | null = null;
         try {
@@ -145,15 +150,15 @@ export function registerWatch(program: Command): void {
           });
           const postDuration = Date.now() - postStarted;
           context.store.saveSnapshot(post, { durationMs: postDuration });
-          postSpinner.succeed(`After ${post.id} captured in ${formatDuration(postDuration)}`);
+          postSpinner.succeed(`After: ${post.id} (${formatDuration(postDuration)})`);
         } catch (error) {
-          postSpinner.fail("Post-command snapshot failed");
+          postSpinner.fail("Could not read the machine after the command");
           context.store.updateRun(run.id, {
             exitCode: effectiveCode,
             signal: child.signal,
             durationMs: child.durationMs,
-            stderrTail: tailText(child.stderr),
-            stdoutTail: tailText(child.stdout),
+            stderrTail: tailText(child.stderr, keep),
+            stdoutTail: tailText(child.stdout, keep),
           });
           context.store.logEvent("watch.post_failed", {
             runId: run.id,
@@ -167,8 +172,8 @@ export function registerWatch(program: Command): void {
           exitCode: effectiveCode,
           signal: child.signal,
           durationMs: child.durationMs,
-          stderrTail: tailText(child.stderr),
-          stdoutTail: tailText(child.stdout),
+          stderrTail: tailText(child.stderr, keep),
+          stdoutTail: tailText(child.stdout, keep),
           changeSignatures: [],
         });
         const updatedRun = context.store.getRun(run.id) ?? {
@@ -177,8 +182,8 @@ export function registerWatch(program: Command): void {
           exitCode: effectiveCode,
           signal: child.signal,
           durationMs: child.durationMs,
-          stderrTail: tailText(child.stderr),
-          stdoutTail: tailText(child.stdout),
+          stderrTail: tailText(child.stderr, keep),
+          stdoutTail: tailText(child.stdout, keep),
         };
         const explanation = explainRun(context.store, context.config, updatedRun);
         context.store.updateRun(run.id, {
@@ -209,64 +214,36 @@ export function registerWatch(program: Command): void {
             pre: context.store.getSnapshotMeta(pre.id),
             post: context.store.getSnapshotMeta(post.id),
             changes: explanation.changes,
+            during: explanation.during,
+            since: explanation.since,
+            terminal: explanation.session,
+            notCompared: explanation.notCompared,
             findings: explanation.findings,
             case: caseRecord,
           });
           return;
         }
 
-        context.logger.header(`Run ${updatedRun.id}`);
-        context.logger.raw(
-          `  ${pc.dim("Command")}  ${commandText}\n  ${pc.dim("Exit")}     ${failed ? pc.red(String(effectiveCode)) : pc.green("0")} · ${formatDuration(child.durationMs)} · ${formatRelativeTime(updatedRun.startedAt)}`,
-        );
-        if (reference.snapshotId) {
-          context.logger.raw(
-            `  ${pc.dim("Reference")} ${reference.snapshotId} ${pc.dim(`(${explanation.referenceSource === "pre" ? "before this run" : explanation.referenceSource})`)}`,
-          );
-        }
-        const volatileCount = explanation.changes.length - explanation.nonVolatileChanges.length;
         context.logger.blank();
-        if (explanation.changes.length === 0) {
-          context.logger.info("No machine changes were observed during the command window.");
-          printNoChangeAdvice(context);
-        } else {
-          const hidden = volatileCount > 0 ? ` ${pc.dim(`(${volatileCount} volatile hidden)`)}` : "";
-          context.logger.raw(
-            `  ${explanation.nonVolatileChanges.length} relevant change${explanation.nonVolatileChanges.length === 1 ? "" : "s"}${hidden}`,
-          );
-          printChanges(context, explanation.nonVolatileChanges, {
-            limit: 12,
-            showOrigin: true,
-            showVolatile: false,
-          });
-        }
-
-        if (options.why) {
-          if (explanation.findings.length > 0) {
-            printFindings(context, explanation.findings, { limit: 5 });
-          } else if (failed) {
-            context.logger.header("Ranked hypotheses");
-            context.logger.info("No non-volatile machine changes to rank.");
-            printNoChangeAdvice(context);
-          }
-        } else {
-          context.logger.blank();
-          context.logger.info("Hypotheses skipped (--no-why).");
-        }
+        context.logger.raw(
+          `${pc.bold(updatedRun.id)}  ${failed ? pc.red(`exit ${effectiveCode}`) : pc.green("exit 0")}  ${pc.dim(`${formatDuration(child.durationMs)}, ${formatRelativeTime(updatedRun.startedAt)}`)}`,
+        );
+        printExplanation(context, explanation, { leads: failed && options.why, limit: 12 });
 
         if (caseRecord) {
           context.logger.blank();
+          context.logger.raw(`Opened ${pc.bold(caseRecord.id)}.`);
           context.logger.raw(
-            `${pc.yellow("Case")} ${pc.bold(caseRecord.id)} · ${caseRecord.title}`,
+            pc.dim(
+              `  ${context.logger.cyan(`evd show ${caseRecord.id}`)} for details, ${context.logger.cyan(`evd report --case ${caseRecord.id}`)} for a shareable file.`,
+            ),
           );
-          if (!context.json) {
-            context.logger.raw(
-              `  ${pc.dim("Inspect")} ${context.logger.cyan(`evd case show ${caseRecord.id}`)} · ${pc.dim("Report")} ${context.logger.cyan(`evd report --case ${caseRecord.id}`)}`,
-            );
-          }
-        } else if (!failed) {
+        } else if (failed && !options.why) {
           context.logger.blank();
-          context.logger.raw(pc.dim("  No case opened: the command succeeded."));
+          context.logger.raw(pc.dim("  Leads skipped (--no-why). No case opened."));
+        }
+        if (failed && explanation.nonVolatileChanges.length === 0) {
+          printNoChangeAdvice(context);
         }
       });
       process.exitCode = exitCode;
@@ -292,8 +269,10 @@ function shouldRefreshToolVersions(command: string): boolean {
 
 function printNoChangeAdvice(context: CliContext): void {
   context.logger.blank();
-  context.logger.raw(`  ${pc.dim("Next checks:")}`);
-  context.logger.raw(`    · git diff / git status`);
-  context.logger.raw(`    · lockfile and dependency changes`);
-  context.logger.raw(`    · network, external services, and credentials`);
+  context.logger.raw(
+    pc.dim("  The machine looks the same, so the cause is probably elsewhere. Worth checking:"),
+  );
+  context.logger.raw(pc.dim("    git status and git diff"));
+  context.logger.raw(pc.dim("    the project's lockfile and node_modules"));
+  context.logger.raw(pc.dim("    network access, remote services and expired credentials"));
 }

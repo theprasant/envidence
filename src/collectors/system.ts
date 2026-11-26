@@ -1,5 +1,4 @@
 import { runJsonPowerShell } from "../core/exec.js";
-import { asArray } from "../core/util.js";
 import type {
   HotfixInfo,
   ProgramInfo,
@@ -8,6 +7,7 @@ import type {
   StartupInfo,
   TaskInfo,
 } from "../core/types.js";
+import { asArray } from "../core/util.js";
 
 type RawSystem = {
   services?: Array<{
@@ -39,12 +39,14 @@ type RawSystem = {
     wingetId?: string;
   }>;
   hotfixes?: Array<{ HotFixID?: string; InstalledOn?: string }>;
+  failed?: string[] | string;
 };
 
 const SYSTEM_SCRIPT = `
+$failed = @()
 $services = @()
 try {
-  $services = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | ForEach-Object {
+  $services = @(Get-CimInstance Win32_Service -ErrorAction Stop | ForEach-Object {
     @{
       Name = [string]$_.Name
       DisplayName = [string]$_.DisplayName
@@ -54,7 +56,7 @@ try {
       PathName = [string]$_.PathName
     }
   })
-} catch {}
+} catch { $failed += 'services' }
 
 $startup = @()
 $runKeys = @(
@@ -101,7 +103,7 @@ foreach ($folder in $startupFolders) {
 
 $tasks = @()
 try {
-  $tasks = @(Get-ScheduledTask -ErrorAction SilentlyContinue | ForEach-Object {
+  $tasks = @(Get-ScheduledTask -ErrorAction Stop | ForEach-Object {
     @{
       TaskPath = [string]$_.TaskPath
       TaskName = [string]$_.TaskName
@@ -109,7 +111,7 @@ try {
       triggerSummary = [string](($_.Triggers | ForEach-Object { $_.CimClass.CimClassName }) -join ', ')
     }
   })
-} catch {}
+} catch { $failed += 'tasks' }
 
 $programs = @()
 $uninstallKeys = @(
@@ -135,10 +137,10 @@ foreach ($key in $uninstallKeys) {
 
 $hotfixes = @()
 try {
-  $hotfixes = @(Get-HotFix -ErrorAction SilentlyContinue | ForEach-Object {
+  $hotfixes = @(Get-HotFix -ErrorAction Stop | ForEach-Object {
     @{ HotFixID = [string]$_.HotFixID; InstalledOn = [string]$_.InstalledOn }
   })
-} catch {}
+} catch { $failed += 'hotfixes' }
 
 [pscustomobject]@{
   services = $services
@@ -146,6 +148,7 @@ try {
   tasks = $tasks
   programs = $programs
   hotfixes = $hotfixes
+  failed = $failed
 } | ConvertTo-Json -Depth 6 -Compress
 `;
 
@@ -156,6 +159,8 @@ export type SystemData = {
   programs: ProgramInfo[];
   hotfixes: HotfixInfo[];
   warnings: SnapshotWarning[];
+  /** Sections that could not be read. Their facts are left out of diffs. */
+  failed: string[];
 };
 
 export async function collectSystem(): Promise<SystemData> {
@@ -174,7 +179,11 @@ export async function collectSystem(): Promise<SystemData> {
   const startup = asArray(raw.startup)
     .filter((item) => item.name)
     .map((item) => ({
-      scope: (item.scope === "user" ? "user" : item.scope === "startup-folder" ? "startup-folder" : "machine") as StartupInfo["scope"],
+      scope: (item.scope === "user"
+        ? "user"
+        : item.scope === "startup-folder"
+          ? "startup-folder"
+          : "machine") as StartupInfo["scope"],
       name: String(item.name),
       command: String(item.command ?? ""),
       enabled: item.enabled !== false,
@@ -208,7 +217,16 @@ export async function collectSystem(): Promise<SystemData> {
       installedOn: hotfix.InstalledOn ? String(hotfix.InstalledOn) : undefined,
     }))
     .sort((a, b) => a.id.localeCompare(b.id));
-  return { services, startup, tasks, programs, hotfixes, warnings: [] };
+  const failed = asArray(raw.failed).map(String);
+  // Every Windows install has services and scheduled tasks. An empty list means the
+  // query failed quietly, not that they were all removed.
+  if (services.length === 0 && !failed.includes("services")) failed.push("services");
+  if (tasks.length === 0 && !failed.includes("tasks")) failed.push("tasks");
+  const warnings: SnapshotWarning[] = failed.map((section) => ({
+    collector: `system.${section}`,
+    message: `Could not read ${section}; they are left out of comparisons for this snapshot.`,
+  }));
+  return { services, startup, tasks, programs, hotfixes, warnings, failed };
 }
 
 export function emptySystem(warnings: SnapshotWarning[] = []): SystemData {
@@ -219,6 +237,7 @@ export function emptySystem(warnings: SnapshotWarning[] = []): SystemData {
     programs: [],
     hotfixes: [],
     warnings,
+    failed: [],
   };
 }
 

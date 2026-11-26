@@ -1,8 +1,8 @@
 import Table from "cli-table3";
 import pc from "picocolors";
-import type { CliContext } from "./context.js";
 import type { Change, Finding, RunRecord, Snapshot, SnapshotMeta } from "../core/types.js";
 import { formatBytes, formatDuration, formatRelativeTime, formatTimestamp, truncate } from "../core/util.js";
+import type { CliContext } from "./context.js";
 
 export function snapshotCounts(snapshot: Snapshot): Record<string, number> {
   return {
@@ -69,57 +69,56 @@ export function printChanges(
 ): void {
   const { logger } = context;
   if (changes.length === 0) {
-    logger.info("No machine changes detected.");
+    logger.info("Nothing changed.");
     return;
   }
   const shown = changes.slice(0, options.limit ?? 60);
   for (const change of shown) {
     const badge =
-      change.kind === "added"
-        ? pc.green("+")
-        : change.kind === "removed"
-          ? pc.red("-")
-          : change.kind === "reordered"
-            ? pc.yellow("↕")
-            : pc.yellow("~");
-    const volatile = change.volatile && !options.showVolatile ? pc.dim(" · volatile") : "";
-    const origin =
-      options.showOrigin && change.origin === "pre-existing" ? pc.dim(" · pre-existing") : "";
+      change.kind === "added" ? pc.green("+") : change.kind === "removed" ? pc.red("-") : pc.yellow("~");
+    const volatile = change.volatile && !options.showVolatile ? pc.dim(" (background)") : "";
+    const origin = options.showOrigin && change.origin === "pre-existing" ? pc.dim(" (before the run)") : "";
+    const scope = change.scope === "session" ? pc.dim(" (this terminal)") : "";
     logger.raw(
-      `  ${badge} ${pc.bold(change.label)} ${pc.dim(`[${change.category}]`)}${volatile}${origin}\n    ${change.summary}`,
+      `  ${badge} ${change.label} ${pc.dim(`(${change.category})`)}${volatile}${origin}${scope}\n      ${pc.dim(change.summary)}`,
     );
   }
   if (changes.length > shown.length) {
-    logger.raw(pc.dim(`  … ${changes.length - shown.length} more changes`));
+    logger.raw(pc.dim(`  ...and ${changes.length - shown.length} more`));
   }
 }
 
-export function printFindings(context: CliContext, findings: Finding[], options: { limit?: number } = {}): void {
+export function printFindings(
+  context: CliContext,
+  findings: Finding[],
+  options: { limit?: number } = {},
+): void {
   const { logger } = context;
   if (findings.length === 0) return;
-  logger.header("Ranked hypotheses");
+  logger.header("Leads, strongest first");
+  logger.raw(pc.dim("  These are guesses ranked by how likely they are to matter. Check the top one first."));
   for (const finding of findings.slice(0, options.limit ?? 5)) {
-    const color = finding.confidence === "high" ? pc.green : finding.confidence === "medium" ? pc.yellow : pc.dim;
-    const marker = finding.rank === 1 ? `${pc.red("TOP SUSPECT")} · ` : "";
+    const color =
+      finding.confidence === "high" ? pc.green : finding.confidence === "medium" ? pc.yellow : pc.dim;
     logger.raw(
-      `  ${pc.bold(String(finding.rank).padStart(2))}. ${marker}${pc.bold(finding.title)} ${color(`[${finding.confidence}]`)} ${pc.dim(`${finding.score}/100`)}`,
+      `  ${pc.bold(String(finding.rank).padStart(2))}. ${pc.bold(finding.title)} ${color(finding.confidence)} ${pc.dim(`${finding.score}/100`)}`,
     );
-    logger.raw(`      ${pc.dim(`[${finding.category}]`)} ${finding.description}`);
+    logger.raw(`      ${finding.description}`);
     const before = formatFactValue(finding.before);
     const after = formatFactValue(finding.after);
     if (before !== after) {
       logger.raw(`      ${pc.dim("before")} ${before}`);
       logger.raw(`      ${pc.dim("after")}  ${after}`);
     }
-    logger.raw(`      ${pc.dim("Fix")}    ${finding.fix}`);
-    for (const evidence of finding.evidence.slice(0, 4)) {
-      logger.raw(`      ${pc.dim("·")} ${pc.dim(truncate(evidence, 220))}`);
+    logger.raw(`      ${pc.dim("try")}    ${finding.fix}`);
+    for (const evidence of finding.evidence.slice(1, 4)) {
+      logger.raw(`      ${pc.dim(truncate(evidence, 220))}`);
     }
   }
 }
 
 function formatFactValue(value: unknown): string {
-  if (value === null || value === undefined) return pc.dim("—");
+  if (value === null || value === undefined) return pc.dim("none");
   if (typeof value === "string") return truncate(value, 220);
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (typeof value === "object" && !Array.isArray(value)) {
@@ -145,7 +144,7 @@ export function printRun(context: CliContext, run: RunRecord): void {
 
 export function printRunTable(context: CliContext, runs: RunRecord[]): void {
   if (runs.length === 0) {
-    context.logger.info("No runs recorded yet. Use `evd watch -- <command>`.");
+    context.logger.info("No runs yet. Try `evd run -- npm test`.");
     return;
   }
   const table = new Table({
@@ -179,7 +178,7 @@ export function printSnapshotTable(context: CliContext, snapshots: SnapshotMeta[
   });
   for (const snapshot of snapshots) {
     table.push([
-      `${snapshot.id}${snapshot.pinned ? pc.yellow(" ★") : ""}`,
+      `${snapshot.id}${snapshot.pinned ? pc.yellow(" *") : ""}`,
       formatRelativeTime(snapshot.createdAt),
       snapshot.profile,
       snapshot.trigger,
@@ -190,16 +189,21 @@ export function printSnapshotTable(context: CliContext, snapshots: SnapshotMeta[
   context.logger.raw(table.toString());
 }
 
-export function printCase(context: CliContext, caseRecord: {
-  id: string;
-  title: string;
-  status: string;
-  createdAt: number;
-  summary: string;
-  findings: Finding[];
-}): void {
+export function printCase(
+  context: CliContext,
+  caseRecord: {
+    id: string;
+    title: string;
+    status: string;
+    createdAt: number;
+    summary: string;
+    findings: Finding[];
+  },
+): void {
   const { logger } = context;
-  logger.raw(`${pc.bold(caseRecord.id)} ${pc.dim(`[${caseRecord.status}]`)} · ${formatRelativeTime(caseRecord.createdAt)}`);
+  logger.raw(
+    `${pc.bold(caseRecord.id)} ${pc.dim(`[${caseRecord.status}]`)} · ${formatRelativeTime(caseRecord.createdAt)}`,
+  );
   logger.raw(`  ${caseRecord.title}`);
   if (caseRecord.summary) logger.raw(`  ${caseRecord.summary}`);
   printFindings(context, caseRecord.findings, { limit: 3 });

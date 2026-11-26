@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { setSecretPatterns } from "./redact.js";
 import type { Config } from "./types.js";
 import { isWindows } from "./util.js";
 
@@ -25,20 +26,12 @@ export function defaultConfig(): Config {
       hotfixes: true,
       vscodeExtensions: true,
       wsl: true,
-      winget: false,
       cargo: true,
       dotnet: true,
     },
     noise: {
       ignore: [],
-      ignoreServices: [
-        "WaaSMedicSvc",
-        "TrustedInstaller",
-        "wuauserv",
-        "UsoSvc",
-        "BITS",
-        "DoSvc",
-      ],
+      ignoreServices: ["WaaSMedicSvc", "TrustedInstaller", "wuauserv", "UsoSvc", "BITS", "DoSvc"],
       ephemeralPorts: true,
     },
     project: {
@@ -48,10 +41,6 @@ export function defaultConfig(): Config {
     },
     ui: {
       port: 4317,
-    },
-    rollback: {
-      requireConfirmation: true,
-      safetySnapshot: true,
     },
     secretPatterns: [],
   };
@@ -77,10 +66,21 @@ export function configPath(home: string): string {
   return path.join(home, CONFIG_FILENAME);
 }
 
+/**
+ * Creates the store folders. On macOS and Linux the store is limited to the current user, including stores
+ * made by 1.0, which used the default umask. On Windows the default location is already per user.
+ */
 export function ensureHome(home: string): void {
-  mkdirSync(home, { recursive: true });
-  mkdirSync(path.join(home, "objects"), { recursive: true });
-  mkdirSync(path.join(home, "logs"), { recursive: true });
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(home, "objects"), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(home, "logs"), { recursive: true, mode: 0o700 });
+  if (!isWindows) {
+    try {
+      chmodSync(home, 0o700);
+    } catch {
+      // A folder owned by someone else keeps its mode. Reading and writing still work if allowed.
+    }
+  }
 }
 
 export function loadConfig(home: string): Config {
@@ -101,6 +101,12 @@ export function loadConfig(home: string): Config {
     throw new Error(`Unsupported config schema version ${String(merged.schemaVersion)}.`);
   }
   if (!merged.salt) merged.salt = defaults.salt;
+  if (!Array.isArray(merged.secretPatterns)) merged.secretPatterns = [];
+  const invalid = setSecretPatterns(merged.secretPatterns);
+  for (const source of invalid) {
+    process.stderr.write(`envidence: ignoring secretPatterns entry ${JSON.stringify(source)}, it is not a valid regular expression
+`);
+  }
   return merged;
 }
 
@@ -117,7 +123,7 @@ export function ensureConfig(home: string): Config {
 
 export function saveConfig(home: string, config: Config): void {
   ensureHome(home);
-  writeFileSync(configPath(home), `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  writeFileSync(configPath(home), `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function getDotPath(config: Config, dotPath: string): unknown {

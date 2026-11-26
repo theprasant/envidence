@@ -1,7 +1,7 @@
 import type { Command } from "commander";
-import { createSnapshot } from "../core/snapshot.js";
-import { withContext, printJson } from "../cli/context.js";
+import { printJson, withContext } from "../cli/context.js";
 import { printSnapshotSummary, printWarnings, snapshotCounts } from "../cli/format.js";
+import { createSnapshot } from "../core/snapshot.js";
 import { formatDuration } from "../core/util.js";
 
 type InitOptions = {
@@ -13,14 +13,14 @@ type InitOptions = {
 export function registerInit(program: Command): void {
   program
     .command("init")
-    .description("Initialize the local store and take the first full snapshot")
-    .option("--label <label>", "label for the baseline snapshot")
-    .option("--fast", "use the fast collector profile")
-    .option("--no-baseline", "do not mark the snapshot as the active baseline")
+    .description("Create the store, save the first snapshot and tag it good")
+    .option("-m, --label <label>", "label for the first snapshot")
+    .option("--fast", "skip the slow collectors")
+    .option("--no-baseline", "do not tag the first snapshot as good")
     .action(async (options: InitOptions, command: Command) => {
       await withContext(command, async (context) => {
         const profile = options.fast ? "fast" : context.config.profile;
-        const spinner = context.logger.spinner(`Taking ${profile} snapshot of this machine`);
+        const spinner = context.logger.spinner(`Reading this machine (${profile})`);
         const started = Date.now();
         try {
           const snapshot = await createSnapshot({
@@ -29,29 +29,25 @@ export function registerInit(program: Command): void {
             cwd: process.cwd(),
             profile,
             trigger: "manual",
-            label: options.label ?? "Initial baseline",
+            label: options.label ?? "First snapshot",
             onProgress: (message) => spinner.update(message),
           });
           const durationMs = Date.now() - started;
           const meta = context.store.saveSnapshot(snapshot, { durationMs });
           if (options.baseline) {
-            context.store.setBaseline(snapshot.id, options.label ?? "Initial baseline");
+            context.store.setBaseline(snapshot.id, options.label ?? "First snapshot");
           }
           context.store.logEvent("init", {
             snapshotId: snapshot.id,
             baseline: options.baseline,
             durationMs,
           });
-          spinner.succeed(
-            `Initialized ${context.home} in ${formatDuration(durationMs)}`,
-          );
+          spinner.succeed(`Store ready at ${context.home} (${formatDuration(durationMs)})`);
           if (context.json) {
             printJson({
               store: context.home,
               snapshot: meta,
-              baseline: options.baseline
-                ? context.store.getActiveBaseline()
-                : null,
+              baseline: options.baseline ? context.store.getActiveBaseline() : null,
               counts: snapshotCounts(snapshot),
               durationMs,
             });
@@ -63,8 +59,12 @@ export function registerInit(program: Command): void {
           });
           printWarnings(context, snapshot.warnings);
           context.logger.blank();
+          context.logger.raw("Next:");
           context.logger.raw(
-            `Next: ${context.logger.cyan("evd watch -- <command>")} to capture a change, or ${context.logger.cyan("evd diff")}.`,
+            `  ${context.logger.cyan("evd run -- npm test")}   run something and record what changes around it`,
+          );
+          context.logger.raw(
+            `  ${context.logger.cyan("evd status")}            later, see what changed since this snapshot`,
           );
         } catch (error) {
           spinner.fail("Snapshot failed");
