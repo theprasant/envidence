@@ -2,6 +2,11 @@
 
 All notable changes to Envidence are recorded here.
 
+## 1.1.2 - 2026-11-26
+
+Package metadata only. No command behaves differently.
+- Better npm keywords, so the package shows up for searches like env vars, PATH and troubleshooting.
+
 ## 1.1.1 - 2026-11-26
 
 ### Fixed
