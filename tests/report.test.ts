@@ -107,6 +107,10 @@ describe("HTML case report", () => {
       const windows = process.platform === "win32";
       const demoHome = windows ? "C:\\Users\\demo" : "/Users/demo";
       expect(JSON.stringify(standard)).toContain(json(windows ? "<home>\\AppData" : "<home>/AppData"));
+      // Standard keeps the project folder (minus the home part); strict hides it.
+      const projectPath = windows ? "<home>\\projects\\atlas" : "<home>/projects/atlas";
+      expect(standard.run?.cwd).toBe(projectPath);
+      expect(strict.run?.cwd).toBe("<project>");
       expect(JSON.stringify(strict)).not.toContain(json(demoHome));
       expect(JSON.stringify(strict)).not.toContain("atlas-dev");
       expect(JSON.stringify(none)).toContain(json(demoHome));

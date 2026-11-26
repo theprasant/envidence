@@ -2,6 +2,15 @@
 
 All notable changes to Envidence are recorded here.
 
+## 1.1.1 - 2026-11-26
+
+### Fixed
+
+- Reports with the default `standard` redaction replaced the project folder with `<project>`. They now show the
+  real path with only your home folder shortened, as the docs say. `--redact strict` still hides it.
+- Reports also replaced the folder you ran `evd report` from with `<project>`, which could mangle unrelated paths.
+  That folder is no longer used.
+
 ## 1.1.0 - 2026-11-26
 
 The main reason for this release is a bug that made 1.0 report changes that had nothing to do with the failure.

@@ -561,9 +561,9 @@ function redactReportData(
 ): ReportData {
   const home = process.env.USERPROFILE ?? os.homedir();
   const username = post.host.username;
+  // Standard keeps paths (minus the home folder) so the report stays useful. Strict hides the project too.
+  // The folder evd report runs from is never used here: it has nothing to do with the case.
   const replacements: Array<[string, string]> = [
-    [post.project?.root ?? "", "<project>"],
-    [process.cwd(), "<project>"],
     [home, "~"],
     [path.join(home, username), "~"],
     [`C:\\Users\\${username}`, "<home>"],
@@ -573,6 +573,7 @@ function redactReportData(
   ].filter(([value]) => Boolean(value)) as Array<[string, string]>;
   if (level === "strict") {
     if (post.project) {
+      replacements.push([post.project.root, "<project>"]);
       replacements.push([post.project.id, "<project-id>"]);
       replacements.push([path.basename(post.project.root), "<project-name>"]);
       if (post.project.git) {
